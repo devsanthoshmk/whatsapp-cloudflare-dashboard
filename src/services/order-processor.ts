@@ -4,7 +4,7 @@ import { CatalogValidationService } from './catalog-validation.ts';
 import { BillingEngine } from './billing.ts';
 import { OutboxService } from './outbox.ts';
 import type { ValidatedOrderItem } from '../contracts/order.ts';
-import { buildProductMenu } from './product-menu.ts';
+import { buildProductMenu, inferMenuActionFromMessages, productMenuShortcuts } from './product-menu.ts';
 
 export async function sha256Hex(message: string): Promise<string> {
   const msgUint8 = new TextEncoder().encode(message);
@@ -499,10 +499,14 @@ export class OrderProcessor {
       return { success: true, orderId, status: 'review_required' };
     }
 
-    if (extraction.menuMessages?.length || extraction.menuAction) {
+    const menuAction = extraction.menuAction ??
+      (extraction.intent !== 'order' && !mediaBuffers.length
+        ? inferMenuActionFromMessages(messages, recentContext)
+        : undefined);
+    if (extraction.menuMessages?.length || menuAction) {
       const menu = extraction.menuMessages?.length
         ? extraction.menuMessages
-        : await buildProductMenu(db, extraction.menuAction!);
+        : await buildProductMenu(db, menuAction!);
       const eventId = `evt_menu_${batchKey}`;
       const statements = menu.map((interactive, index) => db.prepare(`
         INSERT INTO outbox (id, dedupe_key, customer_wa_id, message_type, payload_json, status, attempts, next_attempt_at, created_at, updated_at)
@@ -515,7 +519,7 @@ export class OrderProcessor {
         INSERT OR IGNORE INTO admin_events (cursor_id, event_type, entity_type, entity_id, customer_wa_id, details_json, created_at)
         VALUES (?1, 'customer.product_menu_queued', 'batch', ?2, ?3, ?4, ?5)
       `).bind(eventId, batchKey, customerWaId,
-        JSON.stringify({ mode: extraction.menuAction?.mode, messageCount: menu.length }), now));
+        JSON.stringify({ mode: menuAction?.mode, messageCount: menu.length }), now));
       if (existingOrderId) {
         statements.push(db.prepare(
           "UPDATE orders SET status = 'cancelled', notes = 'Product browsing, no order placed', updated_at = ?1 WHERE id = ?2"
@@ -530,16 +534,13 @@ export class OrderProcessor {
       if (existingOrderId) {
         await db.prepare("UPDATE orders SET status = 'cancelled', notes = 'Customer inquiry, no order placed', updated_at = ?1 WHERE id = ?2").bind(now, existingOrderId).run();
       }
-      const replyText =
-        'Thank you for reaching out to Vydy Store. For product inquiries or consultation, a pharmacy representative will assist you shortly.';
-
       await OutboxService.enqueue(db, {
         dedupeKey: `out_enquiry_${batchKey}`,
         customerWaId,
         payload: {
           to: customerWaId,
-          type: 'text',
-          text: replyText
+          type: 'interactive',
+          interactive: productMenuShortcuts()
         }
       });
 

@@ -1,5 +1,5 @@
 import type { MenuAction } from '../contracts/order.ts';
-import type { AIToolDefinition, ProductCatalogItem } from '../types.ts';
+import type { AIToolDefinition, Message, ProductCatalogItem } from '../types.ts';
 import { ensureDatabaseAndCatalog } from './catalog-seed.ts';
 import type { WhatsAppInteractive } from './outbox.ts';
 
@@ -60,6 +60,52 @@ export function menuActionFromReply(rawPayload: string | null | undefined, messa
   }
 }
 
+const ORDER_QUANTITY = /^(?:\d+|one|two|three|four|five)\s+\S/i;
+const ORDER_COMMAND = /\b(?:(?:please |(?:can|could) you )?(?:send|give|deliver)(?: me)?|(?:please |(?:can|could) you )?(?:add|order|buy)(?: me)?|i (?:need|want|would like)|i(?:['’]ll| will) (?:take|buy|order))\s+(.+)$/i;
+const BROWSE_SUBJECT = /^(?:(?:all|the|your|available|some|more|other|a list of|a menu of|to see|to browse) )*(?:products|menu|catalog(?:ue)?|options|siddha classics|ayurveda classics)(?:\b|$)/i;
+const BROWSE_REQUEST = /\b(?:what else|anything else|any other (?:products|options)|what (?:do you (?:have|sell|stock|offer)|(?:products|options) (?:do you (?:have|sell|stock|offer)|are available)|are (?:all )?(?:the )?(?:available products|options)|is (?:in stock|available))|(?:anything|something|options|products) for|(?:show|send|list)(?: me)? (?:all |the |your |available )*products|(?:product )?menu|catalog(?:ue)?|list of products|available products)\b|^(?:options|products|any options)$/i;
+const NAMED_ENQUIRY = /^(?:(?:do|would) you (?:have|stock|sell|carry|offer)\s+|(?:how much (?:is|does)|(?:what(?: is|'s) )?(?:the )?price (?:of|for))\s+)(.+?)(?:\s+(?:in stock|available|right now|now|cost))?$/i;
+
+export function inferMenuActionFromMessages(
+  messages: readonly Pick<Message, 'id' | 'type' | 'body' | 'raw_payload'>[],
+  recentContext: readonly Pick<Message, 'direction' | 'body'>[] = []
+): MenuAction | undefined {
+  const text = messages.map(message => message.body?.trim() || '');
+  const clauses = text.flatMap(body => body.split(/[?!.;\n]+/).map(part => part.trim()).filter(Boolean));
+  // A browsing question earlier in a batch must not supersede a purchase request.
+  if (messages.some(message => !['text', 'interactive'].includes(message.type))) return;
+  for (const clause of clauses) {
+    for (const part of clause.split(/\s+(?:and|then|also)\s+/i)) {
+      const subject = part.match(ORDER_COMMAND)?.[1];
+      if (ORDER_QUANTITY.test(part) || (subject && !BROWSE_SUBJECT.test(subject))) return;
+    }
+  }
+
+  for (const message of [...messages].reverse()) {
+    const reply = message.type === 'interactive' && menuActionFromReply(message.raw_payload, message.id);
+    if (reply) return reply;
+  }
+  for (const clause of [...clauses].reverse()) {
+    const tradition = clause.match(/^(?:(?:show(?: me)?|do you (?:have|sell|stock))\s+)?(siddha|ayurveda|ayurvedic)(?: (?:classics|products|medicines|options))?$/i)?.[1];
+    if (tradition) return { mode: tradition.toLowerCase() === 'siddha' ? 'siddha' : 'ayurveda' };
+    if (/^(?:please )?request a product$/i.test(clause)) return { mode: 'custom_request' };
+    if (BROWSE_REQUEST.test(clause)) return { mode: 'full' };
+    const name = clause.match(NAMED_ENQUIRY)?.[1] ??
+      clause.match(/^(?:is\s+)?(.+?)\s+(?:in stock|available)(?:\s+(?:right )?now)?$/i)?.[1];
+    if (name && name.length <= 160) {
+      if (/^(?:(?:any|other|some|more|all|the|your)\s+)*(?:products|options|anything|something|stock)$/i.test(name)) return { mode: 'full' };
+      return { mode: 'requested_product', product_name: name };
+    }
+  }
+  const lastOutbound = recentContext.filter(message => message.direction === 'outbound').at(-1);
+  const name = clauses[0];
+  if (lastOutbound?.body === PRODUCT_NAME_PROMPT && clauses.length === 1 &&
+      /^\p{L}[\p{L}\p{N}\s'’-]{0,159}$/u.test(name) &&
+      !/^(?:i|can|do|buy|order|send|please|need|want|add|another|thanks|thank you|ok|yes|no)\b/i.test(name)) {
+    return { mode: 'requested_product', product_name: name };
+  }
+}
+
 function limit(text: string, max: number): string {
   const characters = Array.from(text.trim());
   return characters.length <= max ? characters.join('') : `${characters.slice(0, max - 1).join('').trimEnd()}…`;
@@ -71,6 +117,10 @@ function buttons(body: string, options: readonly { id: string; title: string }[]
     body: { text: limit(body, 1024) },
     action: { buttons: options.slice(0, 3).map(({ id, title }) => ({ type: 'reply', reply: { id, title: limit(title, 20) } })) }
   };
+}
+
+export function productMenuShortcuts(): WhatsAppInteractive {
+  return buttons(`Browse our Siddha and Ayurveda products using the buttons below. ${REQUEST_HINT}`, navigation.slice(0, 3));
 }
 
 function price(product: ProductCatalogItem): string {
@@ -127,7 +177,6 @@ export async function buildProductMenu(db: D1Database, action: MenuAction): Prom
     }))
   })).filter(section => section.rows.length > 0);
 
-  const shortcuts = buttons('Browse by tradition or request a product by name.', navigation.slice(0, 3));
   if (!sections.length) return [buttons(`No featured products are available in this category right now. ${REQUEST_HINT}`, [navigation[3], navigation[2]])];
 
   return [{
@@ -136,5 +185,5 @@ export async function buildProductMenu(db: D1Database, action: MenuAction): Prom
     body: { text: `Browse Vydy’s featured products and demo prices. Select a product for details.\n\n${REQUEST_HINT}` },
     footer: { text: 'Looking for something else? Type its name.' },
     action: { button: limit('View products', 20), sections }
-  }, ...(action.mode === 'full' ? [shortcuts] : [])];
+  }, ...(action.mode === 'full' ? [productMenuShortcuts()] : [])];
 }

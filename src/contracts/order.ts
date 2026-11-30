@@ -54,12 +54,20 @@ export const ExtractedItemSchema = z.object({
 
 export type ExtractedItem = z.infer<typeof ExtractedItemSchema>;
 
-export const MenuActionSchema = z.object({
+const CanonicalMenuActionSchema = z.object({
   mode: z.enum(['full', 'siddha', 'ayurveda', 'custom_request', 'requested_product']).default('full'),
   product_name: z.string().trim().min(1).max(160).optional()
 }).refine(action => action.mode !== 'requested_product' || Boolean(action.product_name), {
   message: 'product_name is required for requested_product'
 });
+
+export const MenuActionSchema = z.preprocess(input => {
+  if (!input || typeof input !== 'object' || !('mode' in input) || input.mode !== 'product') return input;
+  const name = 'product_name' in input ? input.product_name : undefined;
+  return typeof name === 'string' && name.trim()
+    ? { mode: 'requested_product', product_name: name }
+    : { mode: 'full' };
+}, CanonicalMenuActionSchema);
 
 export type MenuAction = z.infer<typeof MenuActionSchema>;
 

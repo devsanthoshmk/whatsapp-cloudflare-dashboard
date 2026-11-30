@@ -3,7 +3,7 @@ import type { Env, Message } from '../types.ts';
 import { loadProviders, providerCapabilities, recordProviderTest, type Provider } from './provider-settings.ts';
 import { invokeProvider, ProviderFailure } from './provider-adapters.ts';
 import { convertPdf, PDF_LIMITS } from './pdf-document.ts';
-import { buildProductMenu, menuActionFromReply, PRODUCT_MENU_DEFINITION, PRODUCT_NAME_PROMPT } from './product-menu.ts';
+import { buildProductMenu, inferMenuActionFromMessages, menuActionFromReply, PRODUCT_MENU_DEFINITION } from './product-menu.ts';
 import type { WhatsAppInteractive } from './outbox.ts';
 
 export interface BoundedExtractionInput {
@@ -32,8 +32,6 @@ type GatewayExtraction = ExtractionResult & {
   requiresManualReview?: boolean;
   reviewReason?: string;
 };
-
-const MENU_REQUEST = /^(?:please )?(?:(?:show(?: me)?|send(?: me)?|list) (?:all )?(?:the |your )?(?:available )?products|what (?:are (?:all )?(?:the )?available products|products are available)|(?:product )?menu|(?:list of |all |available )products)[?.!]*$/i;
 
 export function cleanModelJson(raw: string): string {
   let cleaned = (raw || '').trim();
@@ -192,11 +190,12 @@ INTENT CLASSIFICATION:
 - "other": Greetings, general chat, or completely unclassifiable content.
 
 PRODUCT BROWSING:
-- For menu, product list, what products are available, or similar, call send_whatsapp_product_menu with mode "full".
+- For broad browsing or follow-ups such as "What else do you have? Now", "anything else?", "what do you sell/stock/offer?", "options?", or "what products are available?", call send_whatsapp_product_menu with mode "full".
+- Unspecified symptom or wellness queries such as "anything for cough/immunity?" can open the full catalog for browsing. Do not recommend a treatment or claim that any product addresses the symptom.
 - For Siddha Classics or Ayurveda Classics, use "siddha" or "ayurveda". For Request a Product without a name, use "custom_request".
 - For a named product availability or price check, and for a bare product name after the store asks for a name, use "requested_product" with just the product name in product_name.
 - Browsing, availability checks, and selecting a product in the menu are enquiries, with items: []. A clear request to buy or order is still an order; do not call the menu tool for it.
-- If function tools are unavailable, include optional "menuAction": {"mode": "...", "product_name": "optional name"} in the JSON reply. After a successful function call, return enquiry JSON with items: [] and do not reproduce the tool's messages.
+- If you reply directly in JSON without calling the tool, include "menuAction" for every product-browsing or availability enquiry. After a successful function call, return enquiry JSON with items: [] and do not reproduce the tool's messages.
 
 RULES FOR "order" intent:
 1. Extract rawName: the product name exactly as the customer stated (e.g. "Dolo 650", "Triphala Churna", "blue notebook").
@@ -240,8 +239,10 @@ Return pure JSON matching this exact structure:
     }
   ],
   "issues": ["string"],
-  "confidenceSummary": "string"
-}`;
+  "confidenceSummary": "string",
+  "menuAction": {"mode": "full" | "siddha" | "ayurveda" | "custom_request" | "requested_product", "product_name": "required only for requested_product"}
+}
+Omit menuAction for orders and unrelated conversation.`;
 
     return { systemPrompt, userParts };
   }
@@ -258,16 +259,8 @@ Return pure JSON matching this exact structure:
           return { intent: 'enquiry', items: [], issues: [], menuAction: reply, menuMessages: await buildProductMenu(env.DB, reply) };
         }
       }
-      if (!input.mediaBuffers?.length && message && input.messages.length === 1) {
-        const text = message.body?.trim() || '';
-        const lastOutbound = input.recentContext?.filter(m => m.direction === 'outbound').at(-1);
-        if (MENU_REQUEST.test(text)) {
-          fallbackMenu = { mode: 'full' };
-        } else if (lastOutbound?.body === PRODUCT_NAME_PROMPT &&
-            /^\p{L}[\p{L}\s'’-]{0,159}$/u.test(text) &&
-            !/^(?:i|can|do|buy|order|send|please|need|want|add|another)\b/i.test(text)) {
-          fallbackMenu = { mode: 'requested_product', product_name: text };
-        }
+      if (!input.mediaBuffers?.length) {
+        fallbackMenu = inferMenuActionFromMessages(input.messages, input.recentContext);
       }
       const request = await this.buildRequest(env, input);
       const settings = await loadProviders(env);
@@ -279,6 +272,7 @@ Return pure JSON matching this exact structure:
         if (Date.now() >= deadline) { failures.push('TOTAL_TIMEOUT'); break; }
         const caps = providerCapabilities(provider);
         if ((hasPdf && !caps.pdf && provider.type !== 'workers_ai') || (hasImages && !caps.images)) { failures.push('UNSUPPORTED_MEDIA'); continue; }
+        let toolResult: { action: MenuAction; messages: WhatsAppInteractive[] } | undefined;
         try {
           let providerRequest = request;
           if (hasPdf && provider.type === 'workers_ai') {
@@ -306,7 +300,6 @@ Return pure JSON matching this exact structure:
             }
             providerRequest = convertedRequest;
           }
-          let toolResult: { action: MenuAction; messages: WhatsAppInteractive[] } | undefined;
           const raw = await invokeProvider(env, provider, {
             ...providerRequest,
             tool: {
@@ -322,7 +315,7 @@ Return pure JSON matching this exact structure:
             }
           }, Math.min(25000, deadline - Date.now()));
           const extraction = ExtractionResultSchema.parse(JSON.parse(cleanModelJson(raw)));
-          if (extraction.intent === 'order' && extraction.items.length && !fallbackMenu) {
+          if (extraction.intent === 'order' && extraction.items.length) {
             delete extraction.menuAction;
             return extraction;
           }
@@ -336,6 +329,9 @@ Return pure JSON matching this exact structure:
             menuMessages: toolResult?.messages ?? await buildProductMenu(env.DB, menuAction)
           };
         } catch (error) {
+          if (toolResult) {
+            return { intent: 'enquiry', items: [], issues: [], menuAction: toolResult.action, menuMessages: toolResult.messages };
+          }
           failures.push(error instanceof ProviderFailure ? error.code : 'INVALID_OUTPUT');
         }
       }

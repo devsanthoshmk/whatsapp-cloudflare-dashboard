@@ -9,12 +9,16 @@ import { AIGatewayService } from '../src/services/ai-gateway.ts';
 import { ensureDatabaseAndCatalog } from '../src/services/catalog-seed.ts';
 import { OrderProcessor } from '../src/services/order-processor.ts';
 import { OutboxService } from '../src/services/outbox.ts';
+import { inferMenuActionFromMessages } from '../src/services/product-menu.ts';
 import { parseWebhookAllEvents } from '../src/handlers/webhook.ts';
 
 const customer = '919876543210';
 const toolName = 'send_whatsapp_product_menu';
 const menuQuestion = 'what are all the available products';
 const enquiry = { intent: 'enquiry', items: [], issues: [] };
+const conversation = (...texts) => texts.map((body, index) => ({
+  id: `message-${index}`, direction: 'inbound', type: 'text', body
+}));
 
 function setup(t) {
   const sqlite = new DatabaseSync(':memory:');
@@ -231,6 +235,106 @@ test('explicit menu questions get a menu when no model provider is available', a
   assert.equal(result.intent, 'enquiry');
   assert.equal(result.requiresManualReview, undefined);
   assert.deepEqual(result.menuMessages.map(message => message.type), ['list', 'button']);
+});
+
+test('infers conversational browsing, tradition and named availability across messages', () => {
+  for (const text of [
+    'What else do you have? Now', 'What else do you have?', 'anything else?',
+    'what do you sell?', 'What do you stock right now?', 'What is in stock?', 'options?',
+    'anything for immunity?', 'Do you have anything for cough?', 'Please send me the menu'
+  ]) {
+    assert.deepEqual(inferMenuActionFromMessages(conversation(text)), { mode: 'full' }, text);
+  }
+  assert.deepEqual(inferMenuActionFromMessages(conversation('What else do you have?', 'Now')), { mode: 'full' });
+  assert.deepEqual(inferMenuActionFromMessages(conversation('anything else?', 'do you have Ashwagandha?')),
+    { mode: 'requested_product', product_name: 'Ashwagandha' });
+  assert.deepEqual(inferMenuActionFromMessages(conversation('do you have Ashwagandha in stock?')),
+    { mode: 'requested_product', product_name: 'Ashwagandha' });
+  assert.deepEqual(inferMenuActionFromMessages(conversation('Siddha options')), { mode: 'siddha' });
+  assert.deepEqual(inferMenuActionFromMessages(conversation('do you have Ayurvedic products?')), { mode: 'ayurveda' });
+  for (const order of ['Now I need Rathakkuraivu, Narai half litre', '2 bottles Triphala Churna', 'Please send 2 bottles of Triphala']) {
+    assert.equal(inferMenuActionFromMessages(conversation('What else do you have?', order)), undefined, order);
+  }
+  assert.equal(inferMenuActionFromMessages(conversation('What else do you have and please add Triphala')), undefined);
+  assert.equal(inferMenuActionFromMessages(conversation('Hello there')), undefined);
+});
+
+test('Workers AI JSON uses menuAction when present and infers it from enquiries when omitted', async t => {
+  const { env } = setup(t);
+  delete env.AI_GATEWAY_API_KEY;
+  let modelResult = { ...enquiry, menuAction: { mode: 'siddha' } };
+  env.AI = { run: async (model, request) => {
+    assert.equal(model, '@cf/google/gemma-4-26b-a4b-it');
+    assert.match(request.messages[0].content, /"menuAction": \{"mode": "full"/);
+    return { response: JSON.stringify(modelResult) };
+  } };
+  const extract = (...texts) => AIGatewayService.extract(env, { customerWaId: customer, messages: conversation(...texts) });
+  assert.equal((await extract('Show me what is in the Siddha collection')).menuAction.mode, 'siddha');
+  modelResult = { ...enquiry, menuAction: { mode: 'product' } };
+  assert.equal((await extract('Hello')).menuAction.mode, 'full');
+  modelResult = enquiry;
+  assert.deepEqual((await extract('What else do you have?', 'Now')).menuMessages.map(item => item.type), ['list', 'button']);
+  assert.match((await extract('do you have Ashwagandha?')).menuMessages[0].body.text, /Ashwagandhadi Lehyam/);
+  const order = { intent: 'order', items: [
+    { rawName: 'Rathakkuraivu', quantity: 1, sourceMessageIds: ['message-1'] },
+    { rawName: 'Narai', quantity: 1, packSize: { value: 500, unit: 'ml' }, sourceMessageIds: ['message-1'] }
+  ], issues: [] };
+  modelResult = order;
+  assert.deepEqual(await extract('Anything else?', 'Now I need Rathakkuraivu, Narai half litre'), order);
+  modelResult = { ...order, items: [{ rawName: 'Triphala Churna', quantity: 2, unit: 'bottle', sourceMessageIds: ['message-0'] }] };
+  assert.deepEqual(await extract('2 bottles Triphala Churna'), modelResult);
+});
+
+test('Gemini keeps a successful menu tool result when the follow-up is prose', async t => {
+  const { env } = setup(t);
+  let calls = 0;
+  let workersCalls = 0;
+  env.AI = { run: async () => {
+    workersCalls++;
+    return { response: JSON.stringify(enquiry) };
+  } };
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    calls++;
+    if (calls === 1) {
+      return Response.json({ candidates: [{ content: { parts: [{
+        functionCall: { name: toolName, args: { mode: 'product' } }
+      }] } }] });
+    }
+    const reply = JSON.parse(init.body).contents.at(-1).parts[0].functionResponse;
+    assert.equal(reply.response.messages[0].type, 'list');
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'Here is the Vydy menu.' }] } }] });
+  });
+  const result = await AIGatewayService.extract(env, {
+    customerWaId: customer, messages: conversation('Can I browse your range?')
+  });
+  assert.equal(calls, 2);
+  assert.equal(workersCalls, 0);
+  assert.equal(result.intent, 'enquiry');
+  assert.deepEqual(result.menuAction, { mode: 'full' });
+  assert.deepEqual(result.menuMessages.map(item => item.type), ['list', 'button']);
+});
+
+test('order processing queues shortcuts for general enquiries and infers menus for plain enquiry or other results', async t => {
+  const { sqlite, env } = setup(t);
+  let extraction = enquiry;
+  t.mock.method(AIGatewayService, 'extract', async () => extraction);
+  const process = async (id, body) => {
+    seedInput(sqlite, id, body);
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  assert.equal((await process('general', 'Can someone help me?')).status, 'enquiry_handled');
+  const row = sqlite.prepare("SELECT * FROM outbox WHERE dedupe_key = 'out_enquiry_general'").get();
+  assert.equal(row.message_type, 'interactive');
+  const { interactive } = JSON.parse(row.payload_json);
+  assert.equal(interactive.type, 'button');
+  assert.match(interactive.body.text, /type any product name/);
+  assert.deepEqual(interactive.action.buttons.map(button => button.reply.title),
+    ['Siddha Classics', 'Ayurveda Classics', 'Request a Product']);
+  assert.equal((await process('discovery', 'What else do you have? Now')).status, 'menu_handled');
+  extraction = { ...enquiry, intent: 'other' };
+  assert.equal((await process('other', 'what do you sell?')).status, 'menu_handled');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 5);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM orders').get().n, 0);
 });
 
 test('menu question, taps and typed availability run through extraction, outbox and dispatch', async t => {
