@@ -42,6 +42,12 @@
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
     
+    html {
+      box-sizing: border-box;
+      max-width: 100vw;
+      overflow-x: hidden;
+    }
+
     body {
       font-family: var(--font-sans);
       background-color: var(--bg-base);
@@ -51,6 +57,8 @@
       height: 100dvh;
       min-height: 100dvh;
       overflow: hidden;
+      overflow-x: hidden;
+      max-width: 100vw;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
@@ -84,24 +92,31 @@
       flex-wrap: nowrap;
       gap: 1rem;
       z-index: 20;
+      max-width: 100vw;
+      box-sizing: border-box;
+      overflow-x: clip;
     }
 
     .header-top-bar {
       display: flex;
       align-items: center;
       gap: 0.75rem;
+      flex-shrink: 0;
     }
 
     .header-top-actions {
       display: flex;
       align-items: center;
       gap: 0.5rem;
+      flex-shrink: 0;
     }
 
     .header-metrics-wrap {
       display: flex;
       align-items: center;
       gap: 0.75rem;
+      min-width: 0;
+      overflow-x: auto;
     }
 
     .brand-section {
@@ -2723,6 +2738,990 @@
     }
 
     /* =========================================================================
+       ORDERS INBOX & NOTIFICATION CENTRE
+       Reuses existing obsidian/emerald tokens. Compact, dense operational UI.
+       ========================================================================= */
+    .orders-view {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      background: var(--bg-base);
+      padding: 1.15rem 1.5rem 1.25rem;
+      overflow: hidden;
+    }
+
+    .orders-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 0.7rem;
+      height: 100%;
+      min-height: 0;
+      width: 100%;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+
+    .orders-topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .orders-title {
+      font-size: 1.3rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+      margin-bottom: 0.2rem;
+    }
+
+    .orders-subtitle {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    .orders-top-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+
+    .demo-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.68rem;
+      font-weight: 600;
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      border-radius: 999px;
+      padding: 0.2rem 0.55rem;
+      white-space: nowrap;
+    }
+
+    .automation-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.7rem;
+      font-weight: 600;
+      padding: 0.24rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .automation-pill[data-tone="success"] {
+      background: rgba(0, 168, 132, 0.12);
+      border-color: rgba(0, 168, 132, 0.3);
+      color: #2ee59d;
+    }
+    .automation-pill[data-tone="warning"] {
+      background: rgba(245, 158, 11, 0.13);
+      border-color: rgba(245, 158, 11, 0.32);
+      color: #fde68a;
+    }
+    .automation-pill[data-tone="danger"] {
+      background: rgba(239, 68, 68, 0.13);
+      border-color: rgba(239, 68, 68, 0.32);
+      color: #fca5a5;
+    }
+
+    .automation-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .btn-orders-action {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 0.38rem 0.7rem;
+      color: var(--text-primary);
+      font-size: 0.75rem;
+      font-weight: 500;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      height: 31px;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn-orders-action:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: var(--border-hover);
+      color: #ffffff;
+    }
+
+    .btn-orders-action:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-orders-action.primary {
+      background: rgba(0, 168, 132, 0.16);
+      border-color: rgba(0, 168, 132, 0.35);
+      color: #2ee59d;
+    }
+
+    .btn-orders-action.primary:hover:not(:disabled) {
+      background: rgba(0, 168, 132, 0.28);
+      border-color: rgba(0, 168, 132, 0.5);
+      color: #ffffff;
+    }
+
+    .orders-demo-note {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.5rem;
+      padding: 0.45rem 0.7rem;
+      border-radius: 8px;
+      background: rgba(245, 158, 11, 0.07);
+      border: 1px solid rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+      font-size: 0.7rem;
+      line-height: 1.4;
+    }
+
+    .orders-demo-note svg {
+      flex-shrink: 0;
+      margin-top: 0.05rem;
+    }
+
+    .orders-error {
+      padding: 0.55rem 0.75rem;
+      border-radius: 8px;
+      background: rgba(239, 68, 68, 0.1);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      color: #fca5a5;
+      font-size: 0.75rem;
+      line-height: 1.4;
+    }
+
+    .orders-body {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      gap: 0.85rem;
+    }
+
+    .orders-list-pane {
+      width: 380px;
+      flex: 0 0 380px;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .orders-toolbar {
+      padding: 0.65rem 0.7rem;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .orders-search-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .orders-search-wrap svg {
+      position: absolute;
+      left: 0.65rem;
+      width: 13px;
+      height: 13px;
+      stroke: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .orders-search-wrap input {
+      width: 100%;
+      background: #161822;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      color: var(--text-primary);
+      padding: 0.45rem 0.7rem 0.45rem 2rem;
+      font-size: 0.78rem;
+      font-family: var(--font-sans);
+      outline: none;
+    }
+
+    .orders-search-wrap input:focus {
+      border-color: rgba(0, 168, 132, 0.5);
+      box-shadow: 0 0 0 3px rgba(0, 168, 132, 0.12);
+    }
+
+    .orders-search-wrap input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .orders-filters {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      flex-wrap: wrap;
+    }
+
+    .order-filter-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      color: var(--text-muted);
+      font-size: 0.68rem;
+      font-weight: 600;
+      font-family: var(--font-sans);
+      padding: 0.22rem 0.5rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .order-filter-btn:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .order-filter-btn[aria-pressed="true"] {
+      background: rgba(0, 168, 132, 0.15);
+      border-color: rgba(0, 168, 132, 0.3);
+      color: #2ee59d;
+    }
+
+    .orders-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 0.4rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+
+    .order-row {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      padding: 0.58rem 0.65rem;
+      color: var(--text-primary);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+      font-family: var(--font-sans);
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .order-row:hover {
+      background: var(--bg-hover);
+      border-color: rgba(255, 255, 255, 0.05);
+    }
+
+    .order-row[aria-pressed="true"] {
+      background: rgba(0, 168, 132, 0.11);
+      border-color: rgba(0, 168, 132, 0.34);
+      box-shadow: inset 3px 0 0 #00a884;
+    }
+
+    .order-row-top,
+    .order-row-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      min-width: 0;
+    }
+
+    .order-row-id {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #f1f5f9;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .order-row-time {
+      font-size: 0.65rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .order-row-meta {
+      font-size: 0.7rem;
+      color: var(--text-secondary);
+    }
+
+    .order-row-customer {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .order-row-total {
+      font-weight: 600;
+      color: #e2e8f0;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .order-row-sub {
+      font-size: 0.67rem;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .orders-empty {
+      margin: auto;
+      padding: 1.75rem 1rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      line-height: 1.5;
+    }
+
+    .order-detail-pane {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .order-detail-empty {
+      margin: auto;
+      padding: 2rem 1.25rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      line-height: 1.5;
+      max-width: 320px;
+    }
+
+    .order-detail-content {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .order-detail-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.7rem;
+      padding: 0.75rem 0.9rem;
+      border-bottom: 1px solid var(--border-subtle);
+      background: #151824;
+    }
+
+    .order-detail-head-left {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.55rem;
+      min-width: 0;
+    }
+
+    .btn-order-back {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border-subtle);
+      color: #ffffff;
+      cursor: pointer;
+    }
+
+    .order-detail-title-row {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+    }
+
+    .order-detail-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: #ffffff;
+      letter-spacing: -0.01em;
+      overflow-wrap: anywhere;
+    }
+
+    .order-detail-sub {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      margin-top: 0.15rem;
+      overflow-wrap: anywhere;
+    }
+
+    .order-detail-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .order-detail-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 0.85rem 0.9rem 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .order-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 0.45rem;
+    }
+
+    .order-summary-item {
+      background: #151824;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 0.5rem 0.6rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.15rem;
+      min-width: 0;
+    }
+
+    .order-summary-label {
+      font-size: 0.61rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .order-summary-value {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #e2e8f0;
+      overflow-wrap: anywhere;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .order-section {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+
+    .order-section-title {
+      font-size: 0.66rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+    }
+
+    .order-items-list {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border-subtle);
+      border-radius: 9px;
+      overflow: hidden;
+    }
+
+    .order-item {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.2rem 0.75rem;
+      padding: 0.5rem 0.65rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+      background: rgba(255, 255, 255, 0.015);
+    }
+
+    .order-item:last-child {
+      border-bottom: none;
+    }
+
+    .order-item-name {
+      font-size: 0.77rem;
+      font-weight: 600;
+      color: #f1f5f9;
+      overflow-wrap: anywhere;
+    }
+
+    .order-item-qty {
+      font-size: 0.67rem;
+      color: var(--text-muted);
+      margin-top: 0.05rem;
+    }
+
+    .order-item-amount {
+      font-size: 0.77rem;
+      font-weight: 600;
+      color: #e2e8f0;
+      text-align: right;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .order-item-note {
+      grid-column: 1 / -1;
+      font-size: 0.66rem;
+      color: #fbbf24;
+      line-height: 1.35;
+    }
+
+    .price-tag {
+      display: inline-flex;
+      align-items: center;
+      font-size: 0.58rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      border-radius: 4px;
+      padding: 0.08rem 0.3rem;
+      margin-left: 0.3rem;
+      vertical-align: middle;
+      border: 1px solid transparent;
+    }
+
+    .price-tag.known {
+      background: rgba(0, 168, 132, 0.14);
+      border-color: rgba(0, 168, 132, 0.28);
+      color: #2dd4bf;
+    }
+
+    .price-tag.estimated {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.3);
+      color: #fbbf24;
+    }
+
+    .order-events-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+    }
+
+    .order-event {
+      display: grid;
+      grid-template-columns: 10px minmax(0, 1fr) auto;
+      gap: 0.55rem;
+      padding: 0.42rem 0;
+      border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+    }
+
+    .order-event:last-child {
+      border-bottom: none;
+    }
+
+    .order-event-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #00a884;
+      margin-top: 0.3rem;
+      flex-shrink: 0;
+    }
+
+    .order-event-dot[data-tone="danger"] { background: #ef4444; }
+    .order-event-dot[data-tone="warning"] { background: #f59e0b; }
+    .order-event-dot[data-tone="info"] { background: #38bdf8; }
+
+    .order-event-title {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: #e2e8f0;
+      overflow-wrap: anywhere;
+    }
+
+    .order-event-desc {
+      font-size: 0.71rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      margin-top: 0.1rem;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+
+    .order-event-time {
+      font-size: 0.64rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+      text-align: right;
+    }
+
+    .order-detail-note {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 0.55rem;
+    }
+
+    .order-action-msg {
+      font-size: 0.7rem;
+      line-height: 1.4;
+      color: #4ade80;
+    }
+
+    .order-action-msg.error {
+      color: #f87171;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      font-size: 0.64rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      text-transform: capitalize;
+      padding: 0.13rem 0.42rem;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .status-pill[data-tone="success"] {
+      background: rgba(0, 168, 132, 0.15);
+      border-color: rgba(0, 168, 132, 0.32);
+      color: #2ee59d;
+    }
+    .status-pill[data-tone="warning"] {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.3);
+      color: #fbbf24;
+    }
+    .status-pill[data-tone="danger"] {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.3);
+      color: #fca5a5;
+    }
+    .status-pill[data-tone="info"] {
+      background: rgba(56, 189, 248, 0.13);
+      border-color: rgba(56, 189, 248, 0.28);
+      color: #7dd3fc;
+    }
+    .status-pill[data-tone="muted"] {
+      background: rgba(148, 163, 184, 0.12);
+      border-color: rgba(148, 163, 184, 0.24);
+      color: #cbd5e1;
+    }
+
+    .badge-order-pill {
+      background: rgba(239, 68, 68, 0.18);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.32);
+      font-size: 0.66rem;
+      font-weight: 700;
+      padding: 0.1rem 0.42rem;
+      border-radius: 999px;
+      line-height: 1;
+    }
+
+    /* Notification Centre */
+    .btn-notif-bell {
+      position: relative;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.15s ease;
+      flex-shrink: 0;
+    }
+
+    .btn-notif-bell:hover {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: var(--border-hover);
+      color: #ffffff;
+    }
+
+    .btn-notif-bell[aria-expanded="true"] {
+      background: rgba(0, 168, 132, 0.15);
+      border-color: rgba(0, 168, 132, 0.35);
+      color: #2ee59d;
+    }
+
+    .notif-unread-badge {
+      position: absolute;
+      top: -5px;
+      right: -5px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 3px;
+      border-radius: 999px;
+      background: #ef4444;
+      border: 2px solid #11131b;
+      color: #ffffff;
+      font-size: 0.56rem;
+      font-weight: 700;
+      line-height: 12px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .notif-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 1180;
+      background: transparent;
+    }
+
+    .notification-panel {
+      position: fixed;
+      top: 64px;
+      right: 16px;
+      z-index: 1190;
+      width: 360px;
+      max-width: calc(100vw - 24px);
+      max-height: min(560px, calc(100dvh - 84px));
+      display: flex;
+      flex-direction: column;
+      background: #141722;
+      border: 1px solid var(--border-hover);
+      border-radius: 14px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+      overflow: hidden;
+      animation: modalFade 0.16s ease-out;
+    }
+
+    .notif-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.8rem 0.9rem;
+      border-bottom: 1px solid var(--border-subtle);
+      background: #161925;
+    }
+
+    .notif-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: #ffffff;
+    }
+
+    .notif-subtitle {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      margin-top: 0.12rem;
+    }
+
+    .notif-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      padding: 0.5rem 0.9rem;
+      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.015);
+    }
+
+    .notif-toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      flex-wrap: wrap;
+    }
+
+    .btn-notif-tool {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      color: var(--text-secondary);
+      font-size: 0.68rem;
+      font-weight: 500;
+      font-family: var(--font-sans);
+      padding: 0.28rem 0.5rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .btn-notif-tool:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: var(--border-hover);
+      color: #ffffff;
+    }
+
+    .btn-notif-tool:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .btn-notif-tool[aria-pressed="true"] {
+      background: rgba(0, 168, 132, 0.14);
+      border-color: rgba(0, 168, 132, 0.3);
+      color: #2ee59d;
+    }
+
+    .notif-error {
+      margin: 0.55rem 0.9rem 0;
+      padding: 0.45rem 0.6rem;
+      border-radius: 7px;
+      background: rgba(239, 68, 68, 0.1);
+      border: 1px solid rgba(239, 68, 68, 0.28);
+      color: #fca5a5;
+      font-size: 0.7rem;
+      line-height: 1.4;
+    }
+
+    .notif-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .notif-item {
+      display: grid;
+      grid-template-columns: 8px minmax(0, 1fr);
+      gap: 0.55rem;
+      padding: 0.65rem 0.9rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+    }
+
+    .notif-item:last-child {
+      border-bottom: none;
+    }
+
+    .notif-item.unread {
+      background: rgba(0, 168, 132, 0.045);
+    }
+
+    .notif-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #00a884;
+      margin-top: 0.32rem;
+      flex-shrink: 0;
+    }
+
+    .notif-dot[data-tone="danger"] { background: #ef4444; }
+    .notif-dot[data-tone="warning"] { background: #f59e0b; }
+    .notif-dot[data-tone="info"] { background: #38bdf8; }
+    .notif-dot[data-tone="muted"] { background: #64748b; }
+
+    .notif-item-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .notif-item-title {
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: #f1f5f9;
+      overflow-wrap: anywhere;
+    }
+
+    .notif-item-time {
+      font-size: 0.62rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .notif-item-msg {
+      font-size: 0.71rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      margin-top: 0.15rem;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+
+    .notif-item-action {
+      margin-top: 0.35rem;
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: #2dd4bf;
+      font-size: 0.68rem;
+      font-weight: 600;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .notif-empty {
+      padding: 2rem 1rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.75rem;
+      line-height: 1.5;
+      margin: auto;
+    }
+
+    .notif-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.5rem 0.9rem;
+      border-top: 1px solid var(--border-subtle);
+      background: #161925;
+      font-size: 0.64rem;
+      color: var(--text-muted);
+    }
+
+    .order-row:focus-visible,
+    .order-filter-btn:focus-visible,
+    .btn-orders-action:focus-visible,
+    .btn-order-back:focus-visible,
+    .btn-notif-bell:focus-visible,
+    .btn-notif-tool:focus-visible,
+    .notif-item-action:focus-visible {
+      outline: 2px solid rgba(0, 168, 132, 0.65);
+      outline-offset: 2px;
+    }
+
+    /* =========================================================================
        MOBILE RESPONSIVENESS OVERHAUL (max-width: 900px)
        ========================================================================= */
     @media (max-width: 900px) {
@@ -3214,6 +4213,950 @@
         bottom: 70px !important;
       }
     }
+
+    /* Orders inbox and notifications on small screens */
+    @media (max-width: 900px) {
+      .view-switcher {
+        gap: 2px !important;
+      }
+
+      .view-nav-btn {
+        font-size: 0.67rem !important;
+        gap: 0.3rem !important;
+        padding: 0.32rem 0.12rem !important;
+      }
+
+      .view-nav-btn svg {
+        width: 13px !important;
+        height: 13px !important;
+        flex-shrink: 0 !important;
+      }
+
+      .view-nav-btn .badge-waitlist-pill,
+      .view-nav-btn .badge-order-pill {
+        font-size: 0.58rem !important;
+        padding: 0.08rem 0.3rem !important;
+      }
+
+      .orders-view {
+        padding: 0.6rem 0.6rem 0.7rem !important;
+      }
+
+      .orders-shell {
+        gap: 0.5rem;
+      }
+
+      .orders-topbar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.45rem;
+      }
+
+      .orders-title {
+        font-size: 1.05rem;
+      }
+
+      .orders-subtitle {
+        font-size: 0.7rem;
+      }
+
+      .orders-top-actions {
+        justify-content: flex-start;
+        gap: 0.35rem;
+      }
+
+      .orders-top-actions .demo-chip {
+        font-size: 0.62rem;
+      }
+
+      .orders-top-actions .automation-pill {
+        font-size: 0.64rem;
+      }
+
+      .btn-orders-action {
+        height: 29px;
+        padding: 0.32rem 0.55rem;
+        font-size: 0.7rem;
+      }
+
+      .orders-demo-note {
+        font-size: 0.66rem;
+        padding: 0.4rem 0.55rem;
+      }
+
+      .orders-body {
+        gap: 0;
+        position: relative;
+      }
+
+      .orders-list-pane {
+        width: 100%;
+        flex: 1 1 auto;
+        border-radius: 10px;
+      }
+
+      .orders-view.order-detail-open .orders-list-pane {
+        display: none !important;
+      }
+
+      .order-detail-pane {
+        display: none;
+        width: 100%;
+        flex: 1 1 auto;
+        border-radius: 10px;
+      }
+
+      .orders-view.order-detail-open .order-detail-pane {
+        display: flex;
+      }
+
+      .btn-order-back {
+        display: inline-flex !important;
+      }
+
+      .order-detail-head {
+        flex-direction: column;
+        align-items: stretch;
+        padding: 0.6rem 0.7rem;
+      }
+
+      .order-detail-actions {
+        justify-content: flex-start;
+      }
+
+      .order-detail-scroll {
+        padding: 0.7rem;
+        gap: 0.75rem;
+      }
+
+      .order-summary-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .order-event {
+        grid-template-columns: 9px minmax(0, 1fr);
+      }
+
+      .order-event-time {
+        grid-column: 2;
+        text-align: left;
+        margin-top: -0.15rem;
+      }
+
+      .notification-panel {
+        top: auto !important;
+        left: 8px;
+        right: 8px;
+        bottom: 8px;
+        width: auto;
+        max-width: none;
+        max-height: 74dvh;
+        border-radius: 14px;
+      }
+
+      .notif-backdrop {
+        background: rgba(7, 9, 14, 0.42);
+      }
+
+      .notif-header {
+        padding: 0.7rem 0.8rem;
+      }
+
+      .notif-toolbar {
+        padding: 0.45rem 0.8rem;
+      }
+
+      .notif-item {
+        padding: 0.6rem 0.8rem;
+      }
+
+      .notif-footer {
+        padding: 0.45rem 0.8rem;
+      }
+    }
+
+    /* AI Provider Settings View */
+    .ai-settings-view {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      height: 100%;
+      width: 100%;
+      overflow-y: auto;
+      background: var(--bg-base);
+      padding: 1.5rem 2rem 2.5rem;
+      box-sizing: border-box;
+    }
+
+    .ai-settings-container {
+      max-width: 960px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+      box-sizing: border-box;
+    }
+
+    .ai-settings-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 1rem;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 1rem;
+    }
+
+    .ai-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .ai-settings-title {
+      font-size: 1.35rem;
+      font-weight: 700;
+      color: #ffffff;
+      letter-spacing: -0.02em;
+    }
+
+    .ai-dirty-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fbbf24;
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      letter-spacing: 0.02em;
+    }
+
+    .ai-dirty-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #fbbf24;
+      animation: ai-pulse 1.8s infinite;
+    }
+
+    @keyframes ai-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    .ai-settings-subtitle {
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      margin-top: 0.35rem;
+      max-width: 650px;
+    }
+
+    .ai-settings-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .btn-ai-primary {
+      background: var(--wa-emerald);
+      color: #ffffff;
+      border: 1px solid rgba(0, 168, 132, 0.4);
+      border-radius: 7px;
+      padding: 0.45rem 0.9rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: all 0.15s ease;
+      font-family: var(--font-sans);
+    }
+
+    .btn-ai-primary:hover:not(:disabled) {
+      background: var(--wa-emerald-hover);
+    }
+
+    .btn-ai-primary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-ai-secondary {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      padding: 0.45rem 0.85rem;
+      font-size: 0.82rem;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: all 0.15s ease;
+      font-family: var(--font-sans);
+    }
+
+    .btn-ai-secondary:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: var(--border-hover);
+    }
+
+    .btn-ai-secondary:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .btn-sm {
+      padding: 0.3rem 0.6rem;
+      font-size: 0.75rem;
+    }
+
+    /* Notice & Conflict Banners */
+    .ai-notice-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      background: rgba(17, 19, 27, 0.7);
+      border: 1px solid var(--border-subtle);
+      border-radius: 9px;
+      padding: 0.7rem 0.95rem;
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    .ai-notice-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.55rem;
+    }
+
+    .ai-notice-item svg {
+      flex-shrink: 0;
+      margin-top: 2px;
+      color: var(--wa-emerald);
+    }
+
+    .ai-conflict-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      color: #fca5a5;
+      font-size: 0.82rem;
+    }
+
+    .ai-conflict-content {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.65rem;
+    }
+
+    .ai-conflict-content svg {
+      flex-shrink: 0;
+      color: #ef4444;
+      margin-top: 1px;
+    }
+
+    .ai-status-message {
+      padding: 0.65rem 0.95rem;
+      border-radius: 7px;
+      font-size: 0.82rem;
+      margin-bottom: 0.5rem;
+    }
+    .ai-status-message.error {
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      color: #fca5a5;
+    }
+    .ai-status-message.success {
+      background: rgba(0, 168, 132, 0.12);
+      border: 1px solid rgba(0, 168, 132, 0.3);
+      color: #2ee59d;
+    }
+
+    /* Provider Cards List */
+    .ai-providers-list {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .ai-loading-state {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.75rem;
+      padding: 3rem 1rem;
+      color: var(--text-secondary);
+      font-size: 0.85rem;
+    }
+
+    .ai-spinner {
+      width: 18px;
+      height: 18px;
+      border: 2px solid rgba(255, 255, 255, 0.15);
+      border-top-color: var(--wa-emerald);
+      border-radius: 50%;
+      animation: ai-spin 0.8s linear infinite;
+    }
+
+    @keyframes ai-spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .ai-empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 4rem 2rem;
+      color: var(--text-muted);
+      gap: 0.65rem;
+      text-align: center;
+    }
+
+    .ai-empty-state h3 {
+      font-size: 1.1rem;
+      color: var(--text-primary);
+    }
+
+    .ai-provider-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 11px;
+      padding: 1.15rem 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      transition: border-color 0.15s ease, opacity 0.15s ease;
+      position: relative;
+    }
+
+    .ai-provider-card:hover {
+      border-color: var(--border-hover);
+    }
+
+    .ai-provider-card.is-disabled {
+      opacity: 0.65;
+      background: rgba(17, 19, 27, 0.5);
+    }
+
+    .ai-card-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      padding-bottom: 0.75rem;
+    }
+
+    .ai-card-left {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      flex: 1;
+      min-width: 240px;
+    }
+
+    .ai-reorder-group {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(0, 0, 0, 0.25);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 1px;
+    }
+
+    .btn-ai-icon {
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      border-radius: 4px;
+      width: 26px;
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .btn-ai-icon:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+    }
+
+    .btn-ai-icon:disabled {
+      opacity: 0.25;
+      cursor: not-allowed;
+    }
+
+    .ai-provider-name-input {
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: #ffffff;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      padding: 0.25rem 0.45rem;
+      font-family: var(--font-sans);
+      flex: 1;
+      min-width: 140px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .ai-provider-name-input:focus {
+      background: rgba(0, 0, 0, 0.35);
+      border-color: var(--border-hover);
+      outline: none;
+    }
+
+    .ai-card-badges {
+      min-width: 0;
+      max-width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+
+    .ai-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.18rem 0.5rem;
+      border-radius: 5px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .ai-badge-primary {
+      background: rgba(0, 168, 132, 0.18);
+      color: #2ee59d;
+      border: 1px solid rgba(0, 168, 132, 0.35);
+    }
+
+    .ai-badge-fallback {
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.25);
+    }
+
+    .ai-badge-disabled {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-muted);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .ai-badge-protocol {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .ai-card-right {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    .ai-toggle-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .ai-toggle-switch {
+      position: relative;
+      display: inline-block;
+      width: 34px;
+      height: 18px;
+    }
+
+    .ai-toggle-switch input {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0;
+      cursor: pointer;
+      z-index: 2;
+      margin: 0;
+    }
+
+    .ai-toggle-slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-color: rgba(255, 255, 255, 0.16);
+      transition: .2s;
+      border-radius: 18px;
+    }
+
+    .ai-toggle-slider:before {
+      position: absolute;
+      content: "";
+      height: 14px;
+      width: 14px;
+      left: 2px;
+      bottom: 2px;
+      background-color: white;
+      transition: .2s;
+      border-radius: 50%;
+    }
+
+    .ai-toggle-switch input:checked + .ai-toggle-slider {
+      background-color: var(--wa-emerald);
+    }
+
+    .ai-toggle-switch input:checked + .ai-toggle-slider:before {
+      transform: translateX(16px);
+    }
+
+    /* Card Details & Form Grid */
+    .ai-card-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 0.85rem 1rem;
+    }
+
+    .ai-field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .ai-field-full {
+      grid-column: 1 / -1;
+    }
+
+    .ai-label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+
+    .ai-provider-endpoint-tag {
+      font-size: 0.7rem;
+      font-weight: 500;
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.2);
+      padding: 1px 6px;
+      border-radius: 4px;
+      word-break: break-all;
+    }
+
+    .ai-input {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      padding: 0.45rem 0.65rem;
+      color: var(--text-primary);
+      font-size: 0.82rem;
+      font-family: var(--font-sans);
+      transition: border-color 0.15s ease;
+      width: 100%;
+      box-sizing: border-box;
+    }
+
+    .ai-input:focus {
+      border-color: var(--wa-emerald);
+      outline: none;
+    }
+
+    .ai-input-hint {
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      line-height: 1.35;
+    }
+
+    .ai-input-hint code {
+      background: rgba(255, 255, 255, 0.06);
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-size: 0.7rem;
+      color: #94a3b8;
+    }
+
+    .ai-input-warn {
+      font-size: 0.72rem;
+      color: #fbbf24;
+      line-height: 1.35;
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      margin-top: 0.2rem;
+    }
+
+    .ai-key-box {
+      padding: 0.45rem 0.65rem;
+      background: rgba(0, 0, 0, 0.2);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      font-size: 0.75rem;
+    }
+
+    .ai-key-input-row {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .ai-key-input-row .ai-input {
+      padding-right: 32px;
+    }
+
+    .ai-key-eye {
+      position: absolute;
+      right: 4px;
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      padding: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .ai-key-eye:hover {
+      color: #ffffff;
+    }
+
+    .ai-key-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-top: 0.25rem;
+      font-size: 0.72rem;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
+    }
+
+    .ai-key-source-tag {
+      color: var(--text-muted);
+    }
+    .ai-key-source-tag.active {
+      color: #38bdf8;
+    }
+
+    .ai-clear-key-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      color: #f87171;
+      cursor: pointer;
+      font-size: 0.72rem;
+    }
+
+    /* Capabilities & Quota note */
+    .ai-caps-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      background: rgba(0, 0, 0, 0.2);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      padding: 0.45rem 0.75rem;
+      font-size: 0.74rem;
+    }
+
+    .ai-chips-list {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+
+    .ai-chip {
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      font-size: 0.7rem;
+      font-weight: 500;
+    }
+    .ai-chip.chip-yes {
+      background: rgba(0, 168, 132, 0.12);
+      color: #2ee59d;
+    }
+    .ai-chip.chip-no {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-muted);
+    }
+    .ai-chip.chip-warn {
+      background: rgba(245, 158, 11, 0.12);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.25);
+    }
+
+    .ai-gemma-quota-box {
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.22);
+      border-radius: 6px;
+      padding: 0.45rem 0.7rem;
+      font-size: 0.72rem;
+      color: #fbbf24;
+      display: flex;
+      align-items: flex-start;
+      gap: 0.45rem;
+      line-height: 1.35;
+    }
+
+    .ai-gemma-quota-box svg {
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    /* Card Footer / Testing Section */
+    .ai-card-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.65rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+      padding-top: 0.75rem;
+    }
+
+    .ai-test-wrap {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      flex-wrap: wrap;
+    }
+
+    .btn-ai-test {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 0.35rem 0.75rem;
+      color: var(--text-primary);
+      font-size: 0.75rem;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: all 0.12s ease;
+      font-family: var(--font-sans);
+    }
+
+    .btn-ai-test:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: var(--border-hover);
+    }
+
+    .btn-ai-test:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .ai-test-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.2rem 0.55rem;
+      border-radius: 5px;
+      font-size: 0.72rem;
+      font-weight: 500;
+    }
+
+    .pill-healthy {
+      background: rgba(0, 168, 132, 0.12);
+      color: #2ee59d;
+      border: 1px solid rgba(0, 168, 132, 0.25);
+    }
+
+    .pill-failed {
+      background: rgba(239, 68, 68, 0.12);
+      color: #f87171;
+      border: 1px solid rgba(239, 68, 68, 0.25);
+    }
+
+    .pill-unsupported {
+      background: rgba(245, 158, 11, 0.12);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.25);
+    }
+
+    .pill-untested {
+      color: var(--text-muted);
+      font-size: 0.72rem;
+    }
+
+    .ai-test-note {
+      font-size: 0.7rem;
+      color: var(--text-muted);
+    }
+
+    /* Mobile media query for AI settings */
+    @media (max-width: 820px) {
+      .ai-settings-view {
+        padding: 0.85rem 0.75rem 2rem !important;
+      }
+
+      .ai-card-grid {
+        grid-template-columns: 1fr !important;
+      }
+
+      .ai-settings-header {
+        flex-direction: column !important;
+        align-items: stretch !important;
+        gap: 0.75rem !important;
+      }
+
+      .ai-settings-actions {
+        width: 100% !important;
+        display: flex !important;
+      }
+
+      .ai-settings-actions button {
+        flex: 1 1 0 !important;
+        justify-content: center !important;
+        padding: 0.4rem 0.4rem !important;
+        font-size: 0.75rem !important;
+      }
+
+      .ai-card-topbar {
+        align-items: flex-start !important;
+      }
+
+      .ai-card-left {
+        width: 100% !important;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+    }
   </style>
 </head>
 <body>
@@ -3239,6 +5182,13 @@
       </div>
 
       <div class="header-top-actions">
+        <button id="btn-notifications" class="btn-notif-bell" type="button" title="Notifications" aria-label="Notifications" aria-expanded="false" aria-controls="notification-panel" style="display: none;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span id="notif-unread-badge" class="notif-unread-badge" hidden>0</span>
+        </button>
         <button id="btn-sync-now" class="btn-sync-now" type="button" title="Fetch live API updates now">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" id="icon-sync-spin">
             <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
@@ -3264,6 +5214,15 @@
         </svg>
         <span>Messages</span>
       </button>
+      <button id="btn-view-orders" class="view-nav-btn" type="button" title="Orders inbox and automation status">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"></path>
+          <line x1="3" y1="6" x2="21" y2="6"></line>
+          <path d="M16 10a4 4 0 0 1-8 0"></path>
+        </svg>
+        <span>Orders</span>
+        <span id="badge-orders-count" class="badge-order-pill" hidden>0</span>
+      </button>
       <button id="btn-view-waitlist" class="view-nav-btn" type="button">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
@@ -3282,6 +5241,21 @@
           <line x1="22" y1="11" x2="16" y2="11"></line>
         </svg>
         <span>Multi Send</span>
+      </button>
+      <button id="btn-view-ai-settings" class="view-nav-btn" type="button" title="Configure AI providers and fallback chain" style="display: none;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect>
+          <rect x="9" y="9" width="6" height="6"></rect>
+          <line x1="9" y1="1" x2="9" y2="4"></line>
+          <line x1="15" y1="1" x2="15" y2="4"></line>
+          <line x1="9" y1="20" x2="9" y2="23"></line>
+          <line x1="15" y1="20" x2="15" y2="23"></line>
+          <line x1="20" y1="9" x2="23" y2="9"></line>
+          <line x1="20" y1="14" x2="23" y2="14"></line>
+          <line x1="1" y1="9" x2="4" y2="9"></line>
+          <line x1="1" y1="14" x2="4" y2="14"></line>
+        </svg>
+        <span>AI Settings</span>
       </button>
     </nav>
 
@@ -3331,6 +5305,33 @@
       </div>
     </div>
   </header>
+
+  <!-- Notification Centre (polled automation events) -->
+  <div id="notif-backdrop" class="notif-backdrop" style="display: none;" aria-hidden="true"></div>
+  <div id="notification-panel" class="notification-panel" role="dialog" aria-modal="true" aria-labelledby="notif-title" tabindex="-1" style="display: none;">
+    <div class="notif-header">
+      <div>
+        <div class="notif-title" id="notif-title">Notifications</div>
+        <div class="notif-subtitle" id="notif-subtitle">Automation and order events</div>
+      </div>
+      <button id="btn-notif-close" class="modal-close-btn" type="button" aria-label="Close notifications">✕</button>
+    </div>
+    <div class="notif-toolbar">
+      <div class="notif-toolbar-actions">
+        <button id="btn-notif-enable" class="btn-notif-tool" type="button" aria-pressed="false">Enable browser alerts</button>
+        <button id="btn-notif-mark-read" class="btn-notif-tool" type="button">Mark all read</button>
+      </div>
+      <button id="btn-notif-refresh" class="btn-notif-tool" type="button">Refresh</button>
+    </div>
+    <div class="notif-error" id="notif-error" role="alert" style="display: none;"></div>
+    <div class="order-action-msg" id="notif-action-msg" role="status" aria-live="polite" style="display: none; margin: 0.5rem 0.9rem 0;"></div>
+    <div class="notif-list" id="notif-list" role="list" aria-label="Notification events"></div>
+    <div class="notif-empty" id="notif-empty">No notifications yet. Automation events will appear here.</div>
+    <div class="notif-footer">
+      <span id="notif-poll-status">Polling every 10s</span>
+      <span id="notif-read-status">0 unread</span>
+    </div>
+  </div>
 
   <main>
     <!-- Chat View (Conversations & Active Pane) -->
@@ -3459,6 +5460,114 @@
       </section>
     </div>
 
+    <!-- Orders Inbox Panel -->
+    <section class="orders-view" id="orders-view" style="display: none;" aria-labelledby="orders-title">
+      <div class="orders-shell">
+        <div class="orders-topbar">
+          <div>
+            <h1 class="orders-title" id="orders-title">Orders</h1>
+            <p class="orders-subtitle">Automation-created orders. Open a row to inspect processing events.</p>
+          </div>
+          <div class="orders-top-actions">
+            <span class="demo-chip" title="This dashboard does not collect or process payments.">Demo · no payment</span>
+            <span class="automation-pill" id="automation-pill" data-tone="muted">
+              <span class="automation-dot" aria-hidden="true"></span>
+              <span id="automation-pill-text">Automation: checking…</span>
+            </span>
+            <button id="btn-automation-pause" class="btn-orders-action" type="button" disabled title="Automation status is loading">Pause automation</button>
+            <span id="automation-msg" class="order-action-msg" role="status" aria-live="polite" style="display: none;"></span>
+            <button id="btn-orders-refresh" class="btn-orders-action" type="button" title="Reload orders and automation status">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"></path>
+              </svg>
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="orders-demo-note">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" y1="16" x2="12" y2="12"></line>
+            <line x1="12" y1="8" x2="12.01" y2="8"></line>
+          </svg>
+          <span>Demo dashboard: no real payment is taken. Bill links open externally. Amounts tagged <strong>Estimated</strong> are unconfirmed; <strong>Known</strong> amounts come from the order record.</span>
+        </div>
+
+        <div class="orders-error" id="orders-error" role="alert" style="display: none;"></div>
+
+        <div class="orders-body">
+          <div class="orders-list-pane" id="orders-list-pane">
+            <div class="orders-toolbar">
+              <div class="orders-search-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7"></circle>
+                  <line x1="16" y1="16" x2="21" y2="21"></line>
+                </svg>
+                <input type="text" id="input-order-search" placeholder="Search order, customer or item…" autocomplete="off">
+              </div>
+              <div class="orders-filters" id="orders-filters" role="group" aria-label="Filter orders">
+                <button class="order-filter-btn" type="button" data-order-filter="all" aria-pressed="true">All</button>
+                <button class="order-filter-btn" type="button" data-order-filter="processing" aria-pressed="false">Processing</button>
+                <button class="order-filter-btn" type="button" data-order-filter="failed" aria-pressed="false">Needs retry</button>
+                <button class="order-filter-btn" type="button" data-order-filter="done" aria-pressed="false">Done</button>
+              </div>
+            </div>
+            <div class="orders-list" id="orders-list" role="list" aria-label="Order inbox">
+              <div class="orders-empty" id="orders-empty">Loading orders…</div>
+            </div>
+          </div>
+
+          <div class="order-detail-pane" id="order-detail-pane">
+            <div class="order-detail-empty" id="order-detail-empty">
+              Select an order to inspect its processing status, items and events.
+            </div>
+            <div class="order-detail-content" id="order-detail-content" style="display: none;">
+              <div class="order-detail-head">
+                <div class="order-detail-head-left">
+                  <button id="btn-order-back" class="btn-order-back" type="button" aria-label="Back to orders list" title="Back to orders">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="19" y1="12" x2="5" y2="12"></line>
+                      <polyline points="12 19 5 12 12 5"></polyline>
+                    </svg>
+                  </button>
+                  <div style="min-width: 0;">
+                    <div class="order-detail-title-row">
+                      <span class="order-detail-title" id="order-detail-title" tabindex="-1">Order</span>
+                      <span class="status-pill" id="order-detail-status" data-tone="muted">Unknown</span>
+                    </div>
+                    <div class="order-detail-sub" id="order-detail-sub"></div>
+                  </div>
+                </div>
+                <div class="order-detail-actions">
+                  <a id="order-detail-bill" class="btn-orders-action" href="#" target="_blank" rel="noopener noreferrer" style="display: none;">Open bill</a>
+                  <button id="btn-order-retry" class="btn-orders-action primary" type="button" style="display: none;">Retry processing</button>
+                </div>
+              </div>
+              <div class="order-detail-scroll" id="order-detail-scroll">
+                <div class="order-action-msg error" id="order-detail-error" role="alert" style="display: none;"></div>
+                <div class="order-action-msg" id="order-action-msg" role="status" aria-live="polite" style="display: none;"></div>
+                <div class="order-summary-grid" id="order-summary-grid"></div>
+                <div class="order-section">
+                  <span class="order-section-title">Items</span>
+                  <div class="order-items-list" id="order-items-list"></div>
+                </div>
+                <div class="order-section">
+                  <span class="order-section-title">Processing events</span>
+                  <div class="order-events-list" id="order-events-list"></div>
+                </div>
+                <div class="order-section">
+                  <span class="order-section-title">WhatsApp messages</span>
+                  <div id="order-outbound-list" style="min-width: 0; overflow-wrap: anywhere;"></div>
+                </div>
+                <div class="order-detail-note" id="order-detail-note">No payment is collected by this dashboard. Confirm final amounts and the bill with the store before dispatch.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Waitlist Management Panel -->
     <section class="waitlist-view" id="waitlist-view" style="display: none;">
       <div class="waitlist-container">
@@ -3510,6 +5619,96 @@
             </svg>
             <p>No waitlist requests found</p>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AI Provider Routing & Settings Panel -->
+    <section class="ai-settings-view" id="ai-settings-view" style="display: none;">
+      <div class="ai-settings-container">
+        <!-- Top Summary & Control Bar -->
+        <header class="ai-settings-header">
+          <div class="ai-settings-header-left">
+            <div class="ai-title-wrap">
+              <h1 class="ai-settings-title">AI Provider Routing</h1>
+              <span id="ai-dirty-pill" class="ai-dirty-pill" style="display: none;">
+                <span class="ai-dirty-dot"></span> Unsaved changes
+              </span>
+            </div>
+            <p class="ai-settings-subtitle">
+              Configured providers are evaluated in this order. If the primary provider fails, the gateway automatically falls back to the next enabled provider.
+            </p>
+          </div>
+          <div class="ai-settings-actions">
+            <button id="btn-ai-add-provider" class="btn-ai-secondary" type="button" title="Add a new provider configuration">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+              <span>Add provider</span>
+            </button>
+            <button id="btn-ai-discard" class="btn-ai-secondary" type="button" disabled title="Discard unsaved local changes">
+              Discard
+            </button>
+            <button id="btn-ai-save" class="btn-ai-primary" type="button" disabled title="Save provider routing changes">
+              Save changes
+            </button>
+          </div>
+        </header>
+
+        <!-- Informational Notice / Runtime Tunnel & Secrets Info -->
+        <div class="ai-notice-bar">
+          <div class="ai-notice-item">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="16" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12.01" y2="8"></line>
+            </svg>
+            <span><strong>Runtime updates:</strong> Tunnel and endpoint changes take effect immediately in the runtime gateway without redeploying Workers.</span>
+          </div>
+          <div class="ai-notice-item">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            </svg>
+            <span><strong>Write-only secrets:</strong> Saved API keys are never exposed back to the client. Changing provider address requires re-entering the API key.</span>
+          </div>
+        </div>
+
+        <!-- Revision Conflict Warning Banner -->
+        <div id="ai-conflict-banner" class="ai-conflict-banner" style="display: none;">
+          <div class="ai-conflict-content">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
+              <line x1="12" y1="9" x2="12" y2="13"></line>
+              <line x1="12" y1="17" x2="12.01" y2="17"></line>
+            </svg>
+            <div>
+              <strong>Configuration Conflict:</strong>
+              <span> Another administrator updated provider settings on the server. Your unsaved draft has been preserved. Review your changes or reload from the server.</span>
+            </div>
+          </div>
+          <button id="btn-ai-reload-conflict" class="btn-ai-secondary btn-sm" type="button">Reload from server</button>
+        </div>
+
+        <!-- Status / Error Notification -->
+        <div id="ai-status-message" class="ai-status-message" style="display: none;"></div>
+
+        <!-- Provider Cards Container -->
+        <div id="ai-providers-list" class="ai-providers-list">
+          <div class="ai-loading-state" id="ai-loading-state">
+            <div class="ai-spinner"></div>
+            <span>Loading provider configuration...</span>
+          </div>
+        </div>
+
+        <!-- Empty State -->
+        <div id="ai-empty-state" class="ai-empty-state" style="display: none;">
+          <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect>
+            <rect x="9" y="9" width="6" height="6"></rect>
+          </svg>
+          <h3>No AI Providers Configured</h3>
+          <p>Click "Add provider" to configure a primary model gateway.</p>
         </div>
       </div>
     </section>
@@ -3858,6 +6057,6 @@
   <input type="file" id="file-input-doc" accept=".pdf,application/pdf" style="display: none;">
   <input type="file" id="file-input-audio" accept="audio/*" style="display: none;">
 
-  <script src="/app.js?v=20261106_wa_chat_v3"></script>
+  <script src="/app.js?v=20261117_orders_notifications_v1"></script>
 </body>
 </html>

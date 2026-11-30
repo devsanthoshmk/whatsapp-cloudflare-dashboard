@@ -1,13 +1,20 @@
 /**
- * Vector DB / RAG Engine for Cloudflare Workers
- * Performs L2 vector normalization and ultra-fast in-memory cosine similarity
- * calculations over pre-normalized floating point vectors in D1.
+ * Vector DB / RAG Retrieval Engine for Cloudflare Workers
+ * Supports real semantic embeddings via Workers AI (@cf/baai/bge-base-en-v1.5).
+ * Never silently pretends pseudo-hashes are semantic in production.
  */
+
+import type { Env } from '../types.ts';
+
+export interface EmbeddingAdapter {
+  name: string;
+  isSemantic: boolean;
+  generateEmbedding(text: string, env?: Env): Promise<number[]>;
+}
 
 export class VectorEngine {
   /**
    * Computes the L2 (Euclidean) norm of a numeric vector.
-   * ||V||_2 = sqrt(sum(v_i^2))
    */
   static l2Norm(vec: number[]): number {
     let sum = 0;
@@ -19,7 +26,6 @@ export class VectorEngine {
 
   /**
    * Normalizes a vector to unit length (L2 norm = 1.0).
-   * Ensures cosine similarity collapses to a simple dot product.
    */
   static normalize(vec: number[]): number[] {
     const norm = this.l2Norm(vec);
@@ -36,7 +42,6 @@ export class VectorEngine {
 
   /**
    * Computes the dot product between two vectors.
-   * If both vectors are pre-normalized, dotProduct(a, b) === cosineSimilarity(a, b).
    */
   static dotProduct(a: number[], b: number[]): number {
     if (a.length !== b.length) {
@@ -51,7 +56,6 @@ export class VectorEngine {
 
   /**
    * Computes standard cosine similarity between any two vectors.
-   * If they are already normalized, passes directly through dot product.
    */
   static cosineSimilarity(a: number[], b: number[], areNormalized: boolean = false): number {
     if (a.length !== b.length) {
@@ -67,27 +71,64 @@ export class VectorEngine {
   }
 
   /**
-   * Deterministic embedding vector generator for testing and offline harness validation.
-   * Produces a reproducible, normalized pseudo-embedding vector of specified dimension
-   * from any text without needing external LLM API calls.
+   * Real semantic embedding generator using Workers AI (@cf/baai/bge-base-en-v1.5).
+   * If real hardware model is unavailable, strictly fails with explicit error
+   * unless allowTestFallback is explicitly true for offline testing.
+   */
+  static async getEmbedding(
+    text: string,
+    env?: Env,
+    allowTestFallback: boolean = false
+  ): Promise<{ vector: number[]; isSemantic: boolean; adapterName: string }> {
+    const cleanText = (text || '').trim();
+
+    // 1. Check if Cloudflare Workers AI binding exists
+    if ((env as any)?.AI) {
+      try {
+        const response = await (env as any).AI.run('@cf/baai/bge-base-en-v1.5', { text: [cleanText] });
+        if (response?.data?.[0] && Array.isArray(response.data[0])) {
+          return {
+            vector: this.normalize(response.data[0]),
+            isSemantic: true,
+            adapterName: 'workers_ai_bge_base'
+          };
+        }
+      } catch (err: any) {
+        console.warn('[VectorEngine] Workers AI embedding failed:', err?.message);
+      }
+    }
+
+    // 2. Reject silently pretending pseudo-hash is semantic in production
+    if (!allowTestFallback) {
+      throw new Error('NO_SEMANTIC_MODEL_CONFIGURED: Semantic embeddings require Cloudflare Workers AI binding (env.AI). Set allowTestFallback: true for offline testing only.');
+    }
+
+    // 3. Explicitly labeled offline test fallback
+    return {
+      vector: this.generateDeterministicEmbedding(cleanText),
+      isSemantic: false,
+      adapterName: 'test_deterministic_ngram_hash'
+    };
+  }
+
+  /**
+   * Deterministic embedding vector generator for offline unit testing only.
    */
   static generateDeterministicEmbedding(text: string, dimension: number = 384): number[] {
     const raw = new Array<number>(dimension).fill(0);
     const cleanText = (text || '').trim().toLowerCase();
-    
-    // Hash sliding n-grams into vector dimensions
+
     let seed = 0x811c9dc5;
     for (let i = 0; i < cleanText.length; i++) {
       const char = cleanText.charCodeAt(i);
       seed ^= char;
       seed = (seed * 0x01000193) >>> 0;
-      
+
       const bucket = (seed + i) % dimension;
       const weight = ((char % 10) + 1) / 10;
       raw[bucket] += (seed % 2 === 0 ? 1 : -1) * weight;
     }
 
-    // Add positional token weight
     const tokens = cleanText.split(/\s+/);
     for (let t = 0; t < tokens.length; t++) {
       const tok = tokens[t];

@@ -4,10 +4,12 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
+  "ai": { "binding": "AI" },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application"
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/bill/*", "/api/*", "/webhook"]
   },
   "d1_databases": [
     {
@@ -23,8 +25,30 @@
       "preview_bucket_name": "whatsapp-media-dev"
     }
   ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CUSTOMER_ORDERS_DO",
+        "class_name": "CustomerOrdersDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CustomerOrdersDO"]
+    }
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
   "vars": {
     "PHONE_NUMBER_ID": "1443763802148612",
-    "WABA_ID": "1372244598006760"
+    "WABA_ID": "1372244598006760",
+    "AI_GATEWAY_BASE_URL": "https://prostores-employed-plumbing-pants.trycloudflare.com",
+    "AI_GATEWAY_MODEL": "gemini-3.8-flash-low",
+    "PUBLIC_APP_URL": "https://whatsapp-cloudflare-dashboard.sanpro.workers.dev",
+    "MOCK_OUTBOUND": "false",
+    "DEMO_FALLBACK_PRICE_PAISE": "10000"
   }
 }

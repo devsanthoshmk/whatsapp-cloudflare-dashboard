@@ -1,7 +1,7 @@
 import type { Context } from 'hono';
-import type { Env, Customer, Message, UsageStats, WaitlistEntry } from '../types';
-import { R2ZeroBillingGuard } from '../services/r2-guard';
-import { AuthService } from '../services/auth';
+import type { Env, Customer, Message, UsageStats, WaitlistEntry } from '../types.ts';
+import { R2ZeroBillingGuard } from '../services/r2-guard.ts';
+import { AuthService } from '../services/auth.ts';
 
 /**
  * Resolves media URL directly to R2 public URL if configured (bypassing Worker invocations

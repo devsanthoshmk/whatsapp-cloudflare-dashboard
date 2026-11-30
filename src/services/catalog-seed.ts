@@ -211,7 +211,22 @@ export const SEED_AYUSH_PRODUCTS: Omit<ProductCatalogItem, 'id' | 'created_at' |
     stock_quantity: 100,
     is_active: 1,
     description: 'Mess-free herbal roll-on with Gandhapura oil, Shallaki, and Nirgundi for targeted joint and neck relief.'
-  }
+  },
+
+  // Classical Siddha medicines (demo tax metadata consistent with classical AYUSH items).
+  ...[
+    { sku: 'SID-CLA-001', name: 'Kabasura Kudineer Chooranam', classical_name: 'Kabasura Kudineer', unit_mrp: 160, unit_measure: '100g', category: 'churna', description: 'Classical Siddha decoction powder.' },
+    { sku: 'SID-CLA-002', name: 'Nilavembu Kudineer Chooranam', classical_name: 'Nilavembu Kudineer', unit_mrp: 145, unit_measure: '100g', category: 'churna', description: 'Classical Siddha decoction powder.' },
+    { sku: 'SID-CLA-003', name: 'Amukkara Chooranam', unit_mrp: 180, unit_measure: '100g', category: 'churna', description: 'Classical Siddha herbal powder.' },
+    { sku: 'SID-CLA-004', name: 'Thippili Rasayanam', unit_mrp: 220, unit_measure: '200g', category: 'classical_medicine', description: 'Classical Siddha herbal paste.' },
+    { sku: 'SID-CLA-005', name: 'Nellikai Legiyam', unit_mrp: 235, unit_measure: '200g', category: 'classical_medicine', description: 'Classical Siddha amla-based paste.' }
+  ].map(product => ({
+    ...product,
+    hsn_code: '3004 90 13',
+    gst_rate: 0.05,
+    stock_quantity: 60,
+    is_active: 1
+  }))
 ];
 
 export async function ensureDatabaseAndCatalog(db: D1Database): Promise<{ seeded: boolean; count: number }> {
@@ -286,12 +301,6 @@ export async function ensureDatabaseAndCatalog(db: D1Database): Promise<{ seeded
   }
 
   try {
-    // Check if catalog is already populated
-    const existing = await db.prepare('SELECT COUNT(*) as cnt FROM product_catalog').first<{ cnt: number }>();
-    if (existing && existing.cnt > 0) {
-      return { seeded: false, count: existing.cnt };
-    }
-
     // Seed catalog items
     const now = Date.now();
     const statements: D1PreparedStatement[] = [];
@@ -325,11 +334,9 @@ export async function ensureDatabaseAndCatalog(db: D1Database): Promise<{ seeded
       );
     }
 
-    if (statements.length > 0) {
-      await db.batch(statements);
-    }
-
-    return { seeded: true, count: statements.length };
+    const inserts = await db.batch(statements);
+    const total = await db.prepare('SELECT COUNT(*) as cnt FROM product_catalog').first<{ cnt: number }>();
+    return { seeded: inserts.some(result => result.meta.changes > 0), count: total?.cnt ?? 0 };
   } catch (err: any) {
     console.error('[CATALOG SEED ERROR]:', err?.message || err);
     return { seeded: false, count: 0 };

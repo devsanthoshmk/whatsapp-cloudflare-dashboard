@@ -1,8 +1,17 @@
 export interface Env {
   DB: D1Database;
   MEDIA_BUCKET: R2Bucket;
+  CUSTOMER_ORDERS_DO?: DurableObjectNamespace;
   YCLOUD_API_KEY?: string;
+  /** E.164 WhatsApp sender number for YCloud outbound (e.g. +919176650591) */
+  YCLOUD_WHATSAPP_FROM?: string;
+  /** Webhook signing secret for YCloud (HMAC-SHA256 of t.rawBody) */
+  YCLOUD_WEBHOOK_SECRET?: string;
   WEBHOOK_VERIFY_TOKEN?: string;
+  WEBHOOK_APP_SECRET?: string;
+  META_APP_SECRET?: string;
+  /** Meta Graph API access token for resolving media IDs to download URLs */
+  META_ACCESS_TOKEN?: string;
   PHONE_NUMBER_ID?: string;
   WABA_ID?: string;
   AUTH_PASSWORD?: string;
@@ -11,6 +20,30 @@ export interface Env {
   AUTH_SECRET?: string;
   R2_PUBLIC_URL?: string;
   ASSETS?: Fetcher;
+  AI_GATEWAY_BASE_URL?: string;
+  AI_GATEWAY_API_KEY?: string;
+  AI_GATEWAY_MODEL?: string;
+  AI_PROVIDER_ALLOWED_HOSTS?: string;
+  AI?: { run(model: any, input: any, options?: any): Promise<any> };
+  PUBLIC_APP_URL?: string;
+  /**
+   * Set to 'true' to skip real provider calls and simulate success.
+   * Required for tests; never set in production.
+   */
+  MOCK_OUTBOUND?: string;
+  /**
+   * Optional dedicated service token (must be >=32 chars) for AI-tool, catalog,
+   * and billing API endpoints only. Never grants admin or dashboard access.
+   * Dashboard passwords are not accepted as bearer tokens.
+   */
+  AI_TOOLS_TOKEN?: string;
+  /**
+   * Set to 'true' to allow unsigned webhooks (local dev only).
+   * When no signing secrets are configured and this is NOT 'true', webhooks
+   * are rejected (fail-closed). Set explicitly for local dev without secrets.
+   */
+  ALLOW_UNSIGNED_WEBHOOKS?: string;
+  DEMO_FALLBACK_PRICE_PAISE?: string;
 }
 
 export interface Customer {
@@ -139,7 +172,7 @@ export interface ProductCatalogItem {
   category: 'classical_medicine' | 'proprietary_formulation' | 'oil_tailam' | 'arishtam' | 'vati_gutika' | 'churna' | 'wellness' | string;
   hsn_code: string;
   gst_rate: number; // 0.05 for classical, 0.12 for proprietary
-  unit_mrp: number;
+  unit_mrp: number; // In rupees for legacy catalog compatibility
   unit_measure: string;
   stock_quantity: number;
   is_active: number;
@@ -251,5 +284,3 @@ export interface AIToolExecutionResult {
   };
   timestamp: number;
 }
-
-

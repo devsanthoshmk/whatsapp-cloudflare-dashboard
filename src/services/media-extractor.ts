@@ -1,5 +1,5 @@
-import type { Message, MediaExtractionDescriptor } from '../types';
-import { resolveMediaUrl } from '../handlers/api';
+import type { Message, MediaExtractionDescriptor } from '../types.ts';
+import { resolveMediaUrl } from '../handlers/api.ts';
 
 export class MediaExtractorService {
   /**

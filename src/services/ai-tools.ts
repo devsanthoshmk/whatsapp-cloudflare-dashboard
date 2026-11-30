@@ -1,15 +1,30 @@
-import type { Env, Message, AIToolDefinition, AIToolExecutionResult } from '../types';
-import { VectorEngine } from './vector';
-import { BillingEngine, type RawLineItemInput } from './billing';
-import { MediaExtractorService } from './media-extractor';
-import { resolveMediaUrl } from '../handlers/api';
-import { ensureDatabaseAndCatalog } from './catalog-seed';
+import type { Env, Message, AIToolDefinition, AIToolExecutionResult } from '../types.ts';
+import { VectorEngine } from './vector.ts';
+import { BillingEngine, type RawLineItemInput } from './billing.ts';
+import { MediaExtractorService } from './media-extractor.ts';
+import { resolveMediaUrl } from '../handlers/api.ts';
+import { ensureDatabaseAndCatalog } from './catalog-seed.ts';
+import { MenuActionSchema } from '../contracts/order.ts';
+import { buildProductMenu, PRODUCT_MENU_DEFINITION, PRODUCT_MENU_TOOL } from './product-menu.ts';
+import { OutboxService } from './outbox.ts';
 
 /**
  * Registry of all available AI tools with standard OpenAPI / JSON Schema declarations.
  * Compatible with OpenAI Function Calling, Anthropic Tool Use, and Vercel AI SDK.
  */
 export const AI_TOOL_DEFINITIONS: AIToolDefinition[] = [
+  {
+    ...PRODUCT_MENU_DEFINITION,
+    parameters: {
+      ...PRODUCT_MENU_DEFINITION.parameters,
+      required: [],
+      properties: {
+        ...PRODUCT_MENU_DEFINITION.parameters.properties,
+        customer_wa_id: { type: 'string', description: 'Optional WhatsApp destination in E.164 format.' },
+        enqueue: { type: 'boolean', description: 'Set true to enqueue for the supplied customer; defaults to preview only.' }
+      }
+    }
+  },
   {
     name: 'get_message',
     description: 'Retrieve a specific WhatsApp message by message ID with sender, body, and resolved media URL.',
@@ -205,11 +220,37 @@ export class AIToolRegistry {
   ): Promise<AIToolExecutionResult> {
     const timestamp = Date.now();
 
-    // Ensure database tables and catalog are seeded
-    await ensureDatabaseAndCatalog(env.DB);
-
     try {
+      if (toolName !== PRODUCT_MENU_TOOL) await ensureDatabaseAndCatalog(env.DB);
       switch (toolName) {
+        case PRODUCT_MENU_TOOL: {
+          const action = MenuActionSchema.safeParse(args || {});
+          const { customer_wa_id, enqueue } = args || {};
+          if (!action.success || (enqueue !== undefined && typeof enqueue !== 'boolean') ||
+              (customer_wa_id !== undefined && (typeof customer_wa_id !== 'string' || !/^\+?[1-9]\d{6,14}$/.test(customer_wa_id))) ||
+              (enqueue && !customer_wa_id)) {
+            return { tool: toolName, success: false, error: {
+              code: 'INVALID_ARGUMENT', message: 'Supply a valid menu mode, a product_name for requested_product, and an E.164 customer_wa_id when enqueueing.'
+            }, timestamp };
+          }
+          const to = customer_wa_id?.replace(/^\+/, '');
+          const messages = (await buildProductMenu(env.DB, action.data)).map(interactive => ({
+            ...(to ? { to } : {}), type: 'interactive' as const, interactive
+          }));
+          const outboxIds: string[] = [];
+          if (enqueue && to) {
+            const requestId = crypto.randomUUID();
+            for (const [index, message] of messages.entries()) {
+              const { id } = await OutboxService.enqueue(env.DB, {
+                dedupeKey: `menu_${requestId}_${index}`,
+                customerWaId: to,
+                payload: { ...message, to }
+              });
+              outboxIds.push(id);
+            }
+          }
+          return { tool: toolName, success: true, result: { messages, outboxIds }, timestamp };
+        }
         case 'get_message': {
           const { message_id } = args || {};
           if (!message_id) {
@@ -501,19 +542,28 @@ export class AIToolRegistry {
             return { tool: toolName, success: false, error: { code: 'INVALID_ITEMS', message: 'items array is required' }, timestamp };
           }
 
-          const calculation = BillingEngine.calculateInvoice({
-            items,
-            shipping_fee,
-            overall_discount_percent,
-            is_interstate
-          });
+          try {
+            const calculation = BillingEngine.calculateInvoice({
+              items,
+              shipping_fee,
+              overall_discount_percent,
+              is_interstate
+            });
 
-          return {
-            tool: toolName,
-            success: true,
-            result: calculation,
-            timestamp
-          };
+            return {
+              tool: toolName,
+              success: true,
+              result: calculation,
+              timestamp
+            };
+          } catch (calcErr: any) {
+            return {
+              tool: toolName,
+              success: false,
+              error: { code: 'INVALID_ARGUMENT', message: calcErr.message },
+              timestamp
+            };
+          }
         }
 
         case 'create_invoice_draft': {
@@ -532,52 +582,67 @@ export class AIToolRegistry {
             return { tool: toolName, success: false, error: { code: 'MISSING_PARAM', message: 'customer_wa_id and items are required' }, timestamp };
           }
 
-          // First validate items against catalog if needed
+          // Validate items strictly against catalog; do not trust client-supplied prices or invent HSN/GST
           const linesToCalculate: RawLineItemInput[] = [];
           for (const item of items) {
-            if (item.sku && item.unit_mrp && item.hsn_code && item.gst_rate) {
-              linesToCalculate.push(item);
-            } else {
-              // Lookup from catalog
-              const lookup = await env.DB.prepare(
-                'SELECT * FROM product_catalog WHERE (sku = ?1 OR LOWER(name) LIKE ?2) AND is_active = 1 LIMIT 1'
-              ).bind(item.sku || '', `%${(item.name || '').trim().toLowerCase()}%`).first<any>();
+            const cleanName = (item.name || item.sku || '').trim();
+            if (!cleanName) {
+              return { tool: toolName, success: false, error: { code: 'INVALID_ITEM_NAME', message: 'Item name or SKU cannot be empty' }, timestamp };
+            }
 
-              if (lookup) {
-                linesToCalculate.push({
-                  sku: lookup.sku,
-                  name: lookup.name,
-                  classical_name: lookup.classical_name,
-                  hsn_code: lookup.hsn_code,
-                  gst_rate: lookup.gst_rate,
-                  unit_mrp: lookup.unit_mrp,
-                  quantity: Math.max(1, Number(item.quantity) || 1),
-                  discount_percent: item.discount_percent || overall_discount_percent || 0
-                });
-              } else {
-                linesToCalculate.push({
-                  sku: item.sku || 'AYU-GEN',
-                  name: item.name || 'Ayurvedic Medicine',
-                  hsn_code: '3004 90 11',
-                  gst_rate: 0.05,
-                  unit_mrp: Number(item.unit_mrp) || 100,
-                  quantity: Math.max(1, Number(item.quantity) || 1),
-                  discount_percent: item.discount_percent || 0
-                });
-              }
+            const qty = Number(item.quantity);
+            if (!Number.isInteger(qty) || qty < 1 || qty > 10000) {
+              return { tool: toolName, success: false, error: { code: 'INVALID_QUANTITY', message: `Quantity for "${cleanName}" must be an integer between 1 and 10000` }, timestamp };
+            }
+
+            let lookup = await env.DB.prepare(
+              'SELECT * FROM product_catalog WHERE LOWER(sku) = LOWER(?1) AND is_active = 1'
+            ).bind(item.sku || cleanName).first<any>();
+
+            if (!lookup) {
+              lookup = await env.DB.prepare(
+                'SELECT * FROM product_catalog WHERE (LOWER(name) = LOWER(?1) OR LOWER(classical_name) = LOWER(?1)) AND is_active = 1'
+              ).bind(cleanName).first<any>();
+            }
+
+            if (lookup) {
+              linesToCalculate.push({
+                sku: lookup.sku,
+                name: lookup.name,
+                classical_name: lookup.classical_name,
+                hsn_code: lookup.hsn_code,
+                gst_rate: lookup.gst_rate,
+                unit_mrp: lookup.unit_mrp,
+                quantity: qty,
+                discount_percent: typeof item.discount_percent === 'number' ? item.discount_percent : (overall_discount_percent || 0)
+              });
+            } else {
+              // Unmatched item: Demo policy - fixed ₹100, 0% GST, no invented claims
+              linesToCalculate.push({
+                sku: undefined,
+                name: cleanName,
+                hsn_code: undefined,
+                gst_rate: 0.0,
+                unit_mrp: 100.0,
+                quantity: qty,
+                discount_percent: typeof item.discount_percent === 'number' ? item.discount_percent : 0
+              });
             }
           }
 
-          const calculation = BillingEngine.calculateInvoice({
-            items: linesToCalculate,
-            shipping_fee,
-            overall_discount_percent,
-            is_interstate
-          });
+          let calculation: any;
+          try {
+            calculation = BillingEngine.calculateInvoice({
+              items: linesToCalculate,
+              shipping_fee,
+              overall_discount_percent,
+              is_interstate
+            });
+          } catch (calcErr: any) {
+            return { tool: toolName, success: false, error: { code: 'INVALID_ARGUMENT', message: calcErr.message }, timestamp };
+          }
 
-          // Count existing records to generate sequential invoice number
-          const countRes = await env.DB.prepare('SELECT COUNT(*) as cnt FROM billing_records').first<{ cnt: number }>();
-          const invoiceNumber = BillingEngine.generateInvoiceNumber(countRes?.cnt || 0);
+          const invoiceNumber = BillingEngine.generateInvoiceNumber();
 
           // Get customer name if exists
           const customer = await env.DB.prepare('SELECT name FROM customers WHERE wa_id = ?1').bind(customer_wa_id).first<{ name: string }>();

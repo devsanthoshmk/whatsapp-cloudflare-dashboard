@@ -1,9 +1,9 @@
 import type { Context } from 'hono';
-import type { Env } from '../types';
-import { AI_TOOL_DEFINITIONS, AIToolRegistry } from '../services/ai-tools';
-import { VectorEngine } from '../services/vector';
-import { BillingEngine } from '../services/billing';
-import { ensureDatabaseAndCatalog } from '../services/catalog-seed';
+import type { Env } from '../types.ts';
+import { AI_TOOL_DEFINITIONS, AIToolRegistry } from '../services/ai-tools.ts';
+import { VectorEngine } from '../services/vector.ts';
+import { BillingEngine } from '../services/billing.ts';
+import { ensureDatabaseAndCatalog } from '../services/catalog-seed.ts';
 
 /**
  * GET /api/ai/tools
