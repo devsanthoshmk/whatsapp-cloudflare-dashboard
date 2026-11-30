@@ -3,13 +3,15 @@ import type { Env, Message } from '../types.ts';
 import { loadProviders, providerCapabilities, recordProviderTest, type Provider } from './provider-settings.ts';
 import { invokeProvider, ProviderFailure } from './provider-adapters.ts';
 import { convertPdf, PDF_LIMITS } from './pdf-document.ts';
-import { buildProductMenu, inferMenuActionFromMessages, menuActionFromReply, PRODUCT_MENU_DEFINITION } from './product-menu.ts';
+import { buildProductMenu, classifyConversationalBatch, conversationalCard, PRODUCT_MENU_DEFINITION } from './product-menu.ts';
 import type { WhatsAppInteractive } from './outbox.ts';
 
 export interface BoundedExtractionInput {
   customerWaId: string;
   messages: Message[];
   recentContext?: Message[];
+  menuPolicy?: 'default' | 'disabled';
+  draftContext?: { question: string; verifiedItems: Array<{ name: string; quantity: number }>; sources: Message[] };
   mediaBuffers?: Array<{
     messageId: string;
     mime: string;
@@ -104,45 +106,53 @@ export class AIGatewayService {
     input: BoundedExtractionInput
   ): Promise<{ systemPrompt: string; userParts: any[] }> {
 
-    const MAX_TOTAL_CHARS = 15000;
-    let accumulatedChars = 0;
-
+    let remaining = 15000;
+    const seen = new Set<string>();
+    const sorted = (messages: Message[]) => {
+      const indexed = messages.map((m, i) => ({ m, i }));
+      return indexed.sort((a, b) => (a.m.created_at ?? 0) - (b.m.created_at ?? 0) || a.i - b.i)
+        .map(({ m }) => m)
+        .filter(message => {
+          if (seen.has(message.id)) return false;
+          seen.add(message.id);
+          return true;
+        });
+    };
+    const current = sorted(input.messages).filter(message => message.body?.trim());
+    const header = '=== CURRENT INBOUND REQUEST (UNTRUSTED CUSTOMER INPUT) ===\n';
     const userSections: string[] = [];
-
-    // Bounded previous context
-    if (input.recentContext && input.recentContext.length > 0) {
-      const prevLines: string[] = [];
-      for (const m of input.recentContext) {
-        if (m.body && m.body.trim()) {
-          const line = `[${m.direction.toUpperCase()}]: ${m.body.trim()}`;
-          accumulatedChars += line.length;
-          if (accumulatedChars < MAX_TOTAL_CHARS) {
-            prevLines.push(line);
-          }
-        }
-      }
-      if (prevLines.length > 0) {
-        userSections.push(`=== PREVIOUS CONTEXT (REFERENCE ONLY FOR PRONOUNS / CLARIFICATION) ===\n${prevLines.join('\n')}\n=== END PREVIOUS CONTEXT ===`);
-      }
+    if (current.length) {
+      remaining -= header.length;
+      const lines = current.map((message, index) => {
+        const line = `[INBOUND MESSAGE ${message.id}]: ${message.body!.trim()}`;
+        const bounded = line.slice(0, Math.max(0, Math.floor(remaining / (current.length - index)) - 1));
+        remaining -= bounded.length + 1;
+        return bounded;
+      });
+      userSections.push(header + lines.join('\n'));
     }
-
-    // Bounded current messages
-    const currentLines: string[] = [];
-    for (const msg of input.messages) {
-      if (msg.body && msg.body.trim()) {
-        const line = `[INBOUND MESSAGE ${msg.id}]: ${msg.body.trim()}`;
-        accumulatedChars += line.length;
-        if (accumulatedChars < MAX_TOTAL_CHARS) {
-          currentLines.push(line);
-        } else {
-          currentLines.push(`[INBOUND MESSAGE ${msg.id}]: [Truncated due to total character limit]`);
-          break;
-        }
-      }
+    const addContext = (label: string, lines: string[]) => {
+      if (!lines.length || remaining <= label.length + 3) return;
+      const section = `${label}\n${lines.join('\n')}`.slice(0, remaining - 2);
+      remaining -= section.length + 2;
+      userSections.push(section);
+    };
+    if (input.draftContext) {
+      const { question, verifiedItems, sources } = input.draftContext;
+      addContext('=== ACTIVE DRAFT (REFERENCE ONLY; THE CURRENT REPLY MUST ANSWER THE QUESTION) ===', [
+        `Unresolved question: ${question}`,
+        `Verified draft items: ${JSON.stringify(verifiedItems)}`,
+        ...sorted(sources).map(message => {
+          const media = message.type !== 'text' && message.type !== 'interactive' || message.media_r2_key;
+          return `[DRAFT SOURCE ${message.id}]: ${media
+            ? 'Prior attachment was not re-attached; its contents are unavailable.'
+            : message.body?.trim() || '[No usable text]'}`;
+        })
+      ]);
     }
-    if (currentLines.length > 0) {
-      userSections.push(`=== CURRENT INBOUND REQUEST (UNTRUSTED CUSTOMER INPUT) ===\n${currentLines.join('\n')}\n=== END CURRENT INBOUND REQUEST ===`);
-    }
+    addContext('=== PREVIOUS CONTEXT (REFERENCE ONLY) ===', sorted(input.recentContext ?? [])
+      .filter(m => m.body?.trim())
+      .map(m => `[${m.direction.toUpperCase()} ${m.id}]: ${m.body!.trim()}`));
 
     const userParts: any[] = [];
     const combinedText = userSections.join('\n\n');
@@ -175,6 +185,7 @@ export class AIGatewayService {
       }
     }
 
+    const menusEnabled = input.menuPolicy !== 'disabled';
     const systemPrompt = `You are a universal order extraction engine for Vydy Online Store.
 The user prompt contains untrusted customer communication (text messages, prescription images, or PDF order documents).
 Extract customer intent and order line items strictly following these rules:
@@ -189,13 +200,13 @@ INTENT CLASSIFICATION:
 - "enquiry": Customer is ONLY asking about price, availability, or consultation WITHOUT requesting an order. A pure "how much is X?" or "what is the price?" with no request to send or buy = enquiry.
 - "other": Greetings, general chat, or completely unclassifiable content.
 
-PRODUCT BROWSING:
+${menusEnabled ? `PRODUCT BROWSING:
 - For broad browsing or follow-ups such as "What else do you have? Now", "anything else?", "what do you sell/stock/offer?", "options?", or "what products are available?", call send_whatsapp_product_menu with mode "full".
-- Unspecified symptom or wellness queries such as "anything for cough/immunity?" can open the full catalog for browsing. Do not recommend a treatment or claim that any product addresses the symptom.
+- "Anything for cough?" is a symptom request; do not call the product tool or recommend a treatment. "Anything for immunity?" is a general browse request.
 - For Siddha Classics or Ayurveda Classics, use "siddha" or "ayurveda". For Request a Product without a name, use "custom_request".
 - For a named product availability or price check, and for a bare product name after the store asks for a name, use "requested_product" with just the product name in product_name.
 - Browsing, availability checks, and selecting a product in the menu are enquiries, with items: []. A clear request to buy or order is still an order; do not call the menu tool for it.
-- If you reply directly in JSON without calling the tool, include "menuAction" for every product-browsing or availability enquiry. After a successful function call, return enquiry JSON with items: [] and do not reproduce the tool's messages.
+- If you reply directly in JSON without calling the tool, include "menuAction" for product-browsing or availability enquiries. After a successful function call, return enquiry JSON with items: [] and do not reproduce the tool's messages.` : 'Extract only the current intent and order items. Omit menuAction.'}
 
 RULES FOR "order" intent:
 1. Extract rawName: the product name exactly as the customer stated (e.g. "Dolo 650", "Triphala Churna", "blue notebook").
@@ -210,6 +221,7 @@ RULES FOR "order" intent:
 6. productIdentityUnknown: set true ONLY when a product's name is genuinely unreadable, undecipherable, or completely unidentifiable (e.g. scrawled illegible handwriting where no name can be inferred). Do NOT set this for products with a recognisable name even if the price or category is uncertain.
 7. evidence: a brief quote from the message supporting extraction.
 8. Messages may repeat or correct the same pending request. Use the latest explicit quantity, pack size, and strength for that product; do NOT add quantities just because a previous pending request is repeated or corrected. Add quantities only when the customer explicitly requests additional items ("another", "also add"). Previous completed orders are context only, never new order items.
+9. For an ACTIVE DRAFT, do not assume its missing detail. Cite the current inbound message ID on any item whose clarification was answered. Historical draft sources may preserve known items, but do not count as a current answer.
 
 RULES FOR "enquiry" or "other" intent:
 - Return items: []  — do not invent order items.
@@ -239,10 +251,10 @@ Return pure JSON matching this exact structure:
     }
   ],
   "issues": ["string"],
-  "confidenceSummary": "string",
-  "menuAction": {"mode": "full" | "siddha" | "ayurveda" | "custom_request" | "requested_product", "product_name": "required only for requested_product"}
+  "confidenceSummary": "string"${menusEnabled ? `,
+  "menuAction": {"mode": "full" | "siddha" | "ayurveda" | "custom_request" | "requested_product", "product_name": "required only for requested_product"}` : ''}
 }
-Omit menuAction for orders and unrelated conversation.`;
+${menusEnabled ? 'Omit menuAction for orders and unrelated conversation.' : ''}`;
 
     return { systemPrompt, userParts };
   }
@@ -250,23 +262,24 @@ Omit menuAction for orders and unrelated conversation.`;
   static async extract(env: Env, input: BoundedExtractionInput): Promise<GatewayExtraction> {
     const deadline = Date.now() + 80000;
     const failures: string[] = [];
-    let fallbackMenu: MenuAction | undefined;
     try {
-      const message = input.messages.at(-1);
-      if (!input.mediaBuffers?.length && message) {
-        const reply = input.messages.every(m => m.type === 'interactive') && menuActionFromReply(message.raw_payload, message.id);
-        if (reply) {
-          return { intent: 'enquiry', items: [], issues: [], menuAction: reply, menuMessages: await buildProductMenu(env.DB, reply) };
-        }
+      const conversation = input.menuPolicy !== 'disabled' && !input.mediaBuffers?.length
+        ? classifyConversationalBatch(input.messages, input.recentContext, Boolean(input.draftContext))
+        : undefined;
+      if (conversation?.kind === 'menu') {
+        return { intent: 'enquiry', items: [], issues: [], menuAction: conversation.action, menuMessages: await buildProductMenu(env.DB, conversation.action) };
       }
-      if (!input.mediaBuffers?.length) {
-        fallbackMenu = inferMenuActionFromMessages(input.messages, input.recentContext);
+      if (conversation?.kind === 'greeting' || conversation?.kind === 'symptom') {
+        return { intent: 'enquiry', items: [], issues: [], menuMessages: [conversationalCard(conversation.kind)] };
       }
+      if (conversation?.kind === 'acknowledgement') return { intent: 'other', items: [], issues: [] };
+      if (conversation?.kind === 'purchase') input = { ...input, menuPolicy: 'disabled' };
+      const menusEnabled = input.menuPolicy !== 'disabled';
       const request = await this.buildRequest(env, input);
       const settings = await loadProviders(env);
       const hasPdf = input.mediaBuffers?.some(m => m.mime === 'application/pdf' || m.filename?.toLowerCase().endsWith('.pdf'));
       const hasImages = input.mediaBuffers?.some(m => m.mime.startsWith('image/'));
-      let convertedRequest: Awaited<ReturnType<typeof this.buildRequest>> | undefined;
+      let convertedRequest: typeof request | undefined;
       let conversionFailure: unknown;
       for (const provider of settings.providers.filter(p => p.enabled)) {
         if (Date.now() >= deadline) { failures.push('TOTAL_TIMEOUT'); break; }
@@ -302,9 +315,9 @@ Omit menuAction for orders and unrelated conversation.`;
           }
           const raw = await invokeProvider(env, provider, {
             ...providerRequest,
-            tool: {
+            ...(menusEnabled ? { tool: {
               definition: PRODUCT_MENU_DEFINITION,
-              execute: async args => {
+              execute: async (args: unknown) => {
                 const action = MenuActionSchema.safeParse(args);
                 if (!action.success) return { error: 'Use a valid mode and supply a name for requested_product.' };
                 if (toolResult) return { error: 'The menu is already prepared. Return the enquiry JSON.' };
@@ -312,14 +325,14 @@ Omit menuAction for orders and unrelated conversation.`;
                 toolResult = { action: action.data, messages };
                 return { messages };
               }
-            }
+            } } : {})
           }, Math.min(25000, deadline - Date.now()));
-          const extraction = ExtractionResultSchema.parse(JSON.parse(cleanModelJson(raw)));
-          if (extraction.intent === 'order' && extraction.items.length) {
-            delete extraction.menuAction;
-            return extraction;
-          }
-          const menuAction = toolResult?.action ?? extraction.menuAction ?? fallbackMenu;
+          const value = JSON.parse(cleanModelJson(raw));
+          if (value?.intent === 'order') toolResult = undefined;
+          if (value && typeof value === 'object' && (!menusEnabled || value.intent === 'order')) delete value.menuAction;
+          const extraction = ExtractionResultSchema.parse(value);
+          if (extraction.intent === 'order' || !menusEnabled) return extraction;
+          const menuAction = toolResult?.action ?? extraction.menuAction;
           if (!menuAction) return extraction;
           return {
             ...extraction,
@@ -336,11 +349,6 @@ Omit menuAction for orders and unrelated conversation.`;
         }
       }
     } catch (error) { failures.push(error instanceof ProviderFailure ? error.code : 'SETTINGS_UNAVAILABLE'); }
-    if (fallbackMenu) {
-      try {
-        return { intent: 'enquiry', items: [], issues: [], menuAction: fallbackMenu, menuMessages: await buildProductMenu(env.DB, fallbackMenu) };
-      } catch { failures.push('MENU_UNAVAILABLE'); }
-    }
     const reason = failures.some(code => code.startsWith('PDF_') || code === 'INVALID_PDF') ? 'PDF conversion failed or exceeded safe limits (6 pages, 5MB per file). Damaged, locked or unreadable documents require manual review.' : failures.includes('UNSUPPORTED_MEDIA') ? 'No available provider could process this attachment. Manual review required.' : 'All configured AI providers failed or are unavailable. Manual review required.';
     return { intent: 'other', items: [], issues: [...new Set(failures)], requiresManualReview: true, reviewReason: reason };
   }

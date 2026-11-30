@@ -81,10 +81,19 @@ export async function runWithDelayedAck(
   });
 
   let ackSent = false;
+  let ackAttempted = false;
   let ackSendPromise: Promise<void> | null = null;
   let processorDone = false;
   let pendingMedia = false;
   let processorResult: { success: boolean; orderId?: string; status: string; error?: string };
+  const findFinalReply = () => deps.db.prepare(`
+    SELECT id FROM outbox WHERE dedupe_key IN (?1, ?2, ?3, ?4, ?5, ?6)
+    OR dedupe_key IN (SELECT 'out_placed_' || id || '_rev' || revision FROM orders WHERE batch_key = ?7)
+    UNION ALL SELECT id FROM admin_events WHERE cursor_id = ?8
+    LIMIT 1
+  `).bind(`out_review_${batchKey}`, `out_clarification_${batchKey}`, `out_clar_${batchKey}`,
+    `out_enquiry_${batchKey}`, `out_other_${batchKey}`, `${batchKey}_menu_0`,
+    batchKey, `evt_batch_terminal_${batchKey}`).first();
 
   // If we've already exceeded the threshold, fire immediately but still check
   // that the processor hasn't somehow already committed a final state.
@@ -112,18 +121,12 @@ export async function runWithDelayedAck(
         "SELECT status FROM automation_jobs WHERE batch_key = ?1"
       ).bind(batchKey).first<{ status: string }>();
       if (job && (job.status === 'completed' || job.status === 'failed')) return;
-      const final = await deps.db.prepare(`
-        SELECT id FROM outbox WHERE dedupe_key IN (?1, ?2, ?3, ?4)
-        OR dedupe_key IN (
-          SELECT 'out_placed_' || id || '_rev' || revision FROM orders WHERE batch_key = ?5 OR id = ?6
-        ) LIMIT 1
-      `).bind(`out_review_${batchKey}`, `out_clarification_${batchKey}`,
-        `out_enquiry_${batchKey}`, `out_other_${batchKey}`, batchKey, deps.existingOrderId ?? '').first();
+      const final = await findFinalReply();
       if (final) return;
     } catch { return; }
     if (processorDone && !pendingMedia) return;
 
-    // Enqueue the neutral ACK (dedupe prevents duplicates across resumes)
+    // Atomically enqueue the neutral ACK only if no final reply / terminal event exists
     const ackResult = await OutboxService.enqueue(deps.db, {
       dedupeKey: ackDedupeKey,
       customerWaId,
@@ -132,26 +135,25 @@ export async function runWithDelayedAck(
         type: 'text',
         text: 'Your messages are being processed.',
       },
+      ackGuard: { batchKey, existingOrderId: deps.existingOrderId }
     });
 
-    const committedFinal = await deps.db.prepare(`
-      SELECT id FROM outbox WHERE dedupe_key IN (?1, ?2, ?3, ?4)
-      OR dedupe_key IN (SELECT 'out_placed_' || id || '_rev' || revision FROM orders WHERE batch_key = ?5 OR id = ?6)
-      LIMIT 1
-    `).bind(`out_review_${batchKey}`, `out_clarification_${batchKey}`,
-      `out_enquiry_${batchKey}`, `out_other_${batchKey}`, batchKey, deps.existingOrderId ?? '').first();
+    if (ackResult.suppressed || !ackResult.id) return;
+
+    const committedFinal = await findFinalReply();
     if (committedFinal || (processorDone && !pendingMedia)) {
       await deps.db.prepare("UPDATE outbox SET status = 'cancelled', error_message = 'ACK_SUPPRESSED_FINAL_READY' WHERE id = ?1 AND status IN ('pending', 'failed')")
         .bind(ackResult.id).run();
       return;
     }
     {
+      ackAttempted = true;
       ackSendPromise = (async () => {
         try {
-          await OutboxService.processById(deps.db, deps.env, ackResult.id);
+          const { outcome } = await OutboxService.processById(deps.db, deps.env, ackResult.id);
+          ackSent = outcome === 'sent';
         } catch { /* swallow – best effort */ }
       })();
-      ackSent = true;
       await ackSendPromise;
     }
   };
@@ -183,7 +185,7 @@ export async function runWithDelayedAck(
 
   // Also await the ackRace promise to ensure no dangling unhandled rejections
   await ackRace;
-  if (pendingMedia && nowFn() >= deadlineAt && !ackSent) await sendAck();
+  if (pendingMedia && nowFn() >= deadlineAt && !ackSent && !ackAttempted) await sendAck();
 
   // Clean up persisted deadline
   if (!pendingMedia && processorResult.status !== 'paused') {

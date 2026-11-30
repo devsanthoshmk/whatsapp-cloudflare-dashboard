@@ -9,8 +9,114 @@ import { AIGatewayService } from '../src/services/ai-gateway.ts';
 import { ensureDatabaseAndCatalog } from '../src/services/catalog-seed.ts';
 import { OrderProcessor } from '../src/services/order-processor.ts';
 import { OutboxService } from '../src/services/outbox.ts';
-import { inferMenuActionFromMessages } from '../src/services/product-menu.ts';
+import { classifyConversationalBatch, inferMenuActionFromMessages, normalizeOrderText, orderQuantitiesInReply, PRODUCT_NAME_PROMPT, splitOrderNegationClauses } from '../src/services/product-menu.ts';
 import { parseWebhookAllEvents } from '../src/handlers/webhook.ts';
+
+test('an omitted item remains unresolved on follow-up until confirmed or explicitly removed', async t => {
+  const { sqlite, env } = setup(t);
+  t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    const [source] = input.messages;
+    const items = [{ rawName: 'Dolo', quantity: 2, estimatedUnitPricePaise: 10000, sourceMessageIds: [source.id] }];
+    if (source.id === 'confirm-both') items.push({
+      rawName: 'Aloe', quantity: 3, estimatedUnitPricePaise: 10000, sourceMessageIds: [source.id]
+    });
+    return { intent: 'order', items, issues: [] };
+  });
+  const run = (key, text) => {
+    seedInput(sqlite, key, text);
+    return OrderProcessor.processBatch(env.DB, env, key, customer, [key]);
+  };
+  const first = await run('initial', 'Send 2 Dolo and 3 Aloe');
+  assert.equal(first.status, 'clarification_needed');
+  assert.match(sqlite.prepare('SELECT notes FROM orders WHERE id = ?').get(first.orderId).notes, /"3 Aloe"/);
+  const followUp = await run('dolo-only', 'Send 2 Dolo');
+  assert.deepEqual(followUp, first);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM orders WHERE status = 'placed'").get().n, 0);
+  assert.match(sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_clarification_dolo-only'").get().payload_json, /3 Aloe/);
+
+  const confirmed = await run('confirm-both', 'Send 2 Dolo and 3 Aloe');
+  assert.equal(confirmed.status, 'placed');
+  assert.equal(confirmed.orderId, first.orderId);
+  assert.deepEqual(sqlite.prepare('SELECT raw_input_name FROM order_items WHERE order_id = ? ORDER BY raw_input_name')
+    .all(first.orderId).map(item => item.raw_input_name), ['Aloe', 'Dolo']);
+
+  const second = await run('start-again', 'Send 2 Dolo and 3 Aloe');
+  assert.equal(second.status, 'clarification_needed');
+  const remove = await run('remove-aloe', 'Cancel Aloe');
+  assert.equal(remove.status, 'clarification_needed');
+  assert.doesNotMatch(sqlite.prepare('SELECT notes FROM orders WHERE id = ?').get(second.orderId).notes, /Aloe/);
+  assert.equal((await run('confirm-dolo', 'Send 2 Dolo')).status, 'placed');
+});
+
+test('currency, clinician titles, product forms and cancellation lead-ins classify independently', () => {
+  for (const [text, kind] of [
+    ['150 rupees please', 'unclassified'],
+    ['I paid 150 rupees', 'unclassified'],
+    ['150 paise please', 'unclassified'],
+    ['150.50 rupees please', 'unclassified'],
+    ['2 please', 'unclassified'],
+    ['2 thanks', 'unclassified'],
+    ['2 ok', 'unclassified'],
+    ['2 yes', 'unclassified'],
+    ['2 triphala', 'purchase'],
+    ['2 packs please', 'purchase'],
+    ['Dr. said 2 tablets', 'symptom'],
+    ['Dr. advised 2 tablets', 'symptom'],
+    ['Cold and Cough Syrup', 'unclassified'],
+    ['Cold and cough', 'symptom'],
+    ['I have cold and cough, need syrup', 'symptom'],
+    ['Suffering from cold and cough, need syrup', 'symptom'],
+    ["Wait. Don't send Triphala", 'negated_order']
+  ]) {
+    assert.equal(classifyConversationalBatch(conversation(text)).kind, kind, text);
+  }
+  assert.equal(normalizeOrderText('Dr. said Rs. 100,00,000'), 'Dr said Rs 10000000');
+  assert.deepEqual(orderQuantitiesInReply('150.50 rupees please'), []);
+  for (const unit of ['mg', 'mcg', 'g', 'kg', 'ml', 'l', 'iu']) {
+    assert.deepEqual(orderQuantitiesInReply(`500 ${unit}`), []);
+    assert.deepEqual(orderQuantitiesInReply(`send 2 Dolo 500 ${unit}`), [{ value: 2 }]);
+  }
+  assert.deepEqual(orderQuantitiesInReply('send 2 bottles of Aloe 500 ml'), [{ value: 2, unit: 'bottles' }]);
+  for (const lead of ['Do not', "don't", 'dont', 'never']) {
+    assert.notEqual(classifyConversationalBatch(conversation(`${lead} cancel everything`)).kind, 'negated_order');
+  }
+  for (const text of ['Do not ever cancel everything', 'How do I cancel everything?', 'Cancel everything?',
+    'I would rather not cancel everything', 'I might cancel everything later', 'Maybe cancel everything later']) {
+    assert.notEqual(classifyConversationalBatch(conversation(text)).kind, 'negated_order', text);
+  }
+  assert.equal(classifyConversationalBatch(conversation('Could you cancel everything?')).kind, 'negated_order');
+  for (const text of ['Cancel everything if Aloe is out of stock', 'Cancel everything unless Aloe is available',
+    'Could you cancel everything if the price changes?', 'Could you cancel everything or just Aloe?',
+    'Cancel everything or keep Aloe']) {
+    assert.notEqual(classifyConversationalBatch(conversation(text)).kind, 'negated_order', text);
+  }
+  assert.deepEqual(orderQuantitiesInReply('Also send 3 Dolo'), [{ value: 3 }]);
+  assert.deepEqual(orderQuantitiesInReply('Send another 3 Dolo'), [{ value: 3 }]);
+  assert.deepEqual(orderQuantitiesInReply('Also send 3 pkts of Dolo'), [{ value: 3, unit: 'pkts' }]);
+  assert.deepEqual(orderQuantitiesInReply('Send 2 tabs of Dolo'), [{ value: 2, unit: 'tabs' }]);
+  for (const text of ['If Aloe is out of stock, cancel everything', 'If Aloe is out of stock then cancel everything',
+    'Unless the price stays the same, could you cancel everything?', 'In case the price changes, cancel everything',
+    'Assuming it is out of stock, cancel everything', 'Provided that Aloe is unavailable, cancel everything']) {
+    assert.notEqual(classifyConversationalBatch(conversation(text)).kind, 'negated_order', text);
+  }
+  for (const verb of ['take', 'get', 'have', 'want', 'need', 'order', 'buy', 'send', 'give', 'add']) {
+    assert.deepEqual(orderQuantitiesInReply(`I will ${verb} 2 Dolo 500 mg`), [{ value: 2 }], verb);
+  }
+});
+
+test('an incomplete condition scopes blanket cancellation across one sentence break', () => {
+  for (const text of ['If Aloe is out of stock. Cancel everything', 'If Aloe is out of stock\nCancel everything']) {
+    assert.equal(splitOrderNegationClauses(conversation(text)).blanket, false, text);
+  }
+  for (const text of [
+    'Cancel everything',
+    'Could you cancel everything?',
+    'If Aloe is out of stock, keep Dolo. Cancel everything',
+    'If Aloe is out of stock. Let me know. Cancel everything'
+  ]) {
+    assert.equal(splitOrderNegationClauses(conversation(text)).blanket, true, text);
+  }
+});
 
 const customer = '919876543210';
 const toolName = 'send_whatsapp_product_menu';
@@ -202,7 +308,7 @@ for (const type of ['gemini', 'openai']) {
       return Response.json(response(order));
     });
     const input = body => ({ customerWaId: customer, messages: [{ id: 'ask', direction: 'inbound', type: 'text', body }] });
-    const extracted = await AIGatewayService.extract(env, input(menuQuestion));
+    const extracted = await AIGatewayService.extract(env, input('Could you let me look through the stock range?'));
     assert.equal(extracted.menuMessages.length, 2);
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0, 'model execution must not enqueue');
     assert.deepEqual(await AIGatewayService.extract(env, input('Order two Triphala')), order);
@@ -241,7 +347,7 @@ test('infers conversational browsing, tradition and named availability across me
   for (const text of [
     'What else do you have? Now', 'What else do you have?', 'anything else?',
     'what do you sell?', 'What do you stock right now?', 'What is in stock?', 'options?',
-    'anything for immunity?', 'Do you have anything for cough?', 'Please send me the menu'
+    'anything for immunity?', 'Please send me the menu'
   ]) {
     assert.deepEqual(inferMenuActionFromMessages(conversation(text)), { mode: 'full' }, text);
   }
@@ -259,22 +365,153 @@ test('infers conversational browsing, tradition and named availability across me
   assert.equal(inferMenuActionFromMessages(conversation('Hello there')), undefined);
 });
 
+const browseTap = {
+  id: 'tap', type: 'interactive', body: 'Browse Products',
+  raw_payload: JSON.stringify(ycloudReply('tap', 'button_reply', { id: 'vydy:menu:full', title: 'Browse Products' }))
+};
+
+test('whole-batch classification prioritizes purchases, named enquiries and affirmed symptoms', () => {
+  const classify = (...texts) => classifyConversationalBatch(conversation(...texts));
+  for (const [text, product_name] of [
+    ['Do you stock Cold and Cough Syrup?', 'Cold and Cough Syrup'],
+    ["What's the price of Herbal Pain Relief Balm for Headache?", 'Herbal Pain Relief Balm for Headache']
+  ]) {
+    assert.deepEqual(classify(text), { kind: 'menu', action: { mode: 'requested_product', product_name } });
+  }
+  for (const text of ['I need something for fever', 'Do you have anything for cough?', 'Fever',
+    'I have fever for 2 days', 'Fever 102 F', 'Fever 102 deg', 'no fever, but I have a cough', 'no fever and I have a cough']) {
+    assert.deepEqual(classify(text), { kind: 'symptom' }, text);
+  }
+  assert.equal(classify('no fever or cough').kind, 'unclassified');
+  assert.equal(classify('I have no fever, cough or headache').kind, 'unclassified', 'negated comma-list must NOT be symptomatic');
+  assert.equal(classify('Dolo 650').kind, 'unclassified');
+  assert.equal(classify('anything for immunity?').kind, 'menu');
+  assert.equal(classify('Hey', 'Fever').kind, 'symptom');
+  assert.equal(classify('Hey', 'that information is incorrect').kind, 'unclassified');
+  assert.equal(classify('Hello!', 'thanks').kind, 'greeting');
+  assert.equal(classify('okay', 'got it').kind, 'acknowledgement');
+  for (const text of ['Kabasura Kudineer 2 bottles', 'Want Dolo 650', 'half litre Narai', '1 strip Dolo']) {
+    assert.equal(classifyConversationalBatch([browseTap, ...conversation(text)]).kind, 'purchase', text);
+  }
+  assert.deepEqual(classifyConversationalBatch([browseTap]), { kind: 'menu', action: { mode: 'full' }, tap: true });
+  assert.equal(classifyConversationalBatch([browseTap, ...conversation('I have a question')]).kind, 'unclassified');
+  const recent = [{ direction: 'outbound', body: PRODUCT_NAME_PROMPT }];
+  assert.equal(classifyConversationalBatch(conversation('Fever'), recent).kind, 'symptom');
+  assert.equal(classifyConversationalBatch(conversation('Hey'), recent).kind, 'greeting');
+  assert.equal(classifyConversationalBatch(conversation('Okay'), recent).kind, 'acknowledgement');
+  assert.equal(classifyConversationalBatch(conversation('Dolo 650'), recent).kind, 'menu');
+  assert.equal(classifyConversationalBatch(conversation('Dolo 650'), recent, true).kind, 'unclassified');
+});
+
+test('greeting, symptom and tap batches work without inference and do not duplicate on replay', async t => {
+  const { sqlite, env } = setup(t);
+  const network = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Provider offline'); });
+  const model = t.mock.method(AIGatewayService, 'extract', async () => { throw new Error('Provider offline'); });
+  const run = (key, ...ids) => OrderProcessor.processBatch(env.DB, env, key, customer, ids);
+  const messages = key => sqlite.prepare('SELECT payload_json FROM outbox WHERE dedupe_key IN (?, ?) ORDER BY rowid')
+    .all(`${key}_menu_0`, `${key}_menu_1`).map(row => JSON.parse(row.payload_json).interactive);
+  seedInput(sqlite, 'hi1', 'Hey');
+  seedInput(sqlite, 'fever1', 'Fever');
+  for (let attempt = 0; attempt < 2; attempt++) assert.equal((await run('combined', 'hi1', 'fever1')).status, 'menu_handled');
+  assert.equal(messages('combined').length, 1);
+  assert.match(messages('combined')[0].body.text, /^Please speak with a qualified clinician/);
+  seedInput(sqlite, 'hi2', 'Hey');
+  seedInput(sqlite, 'fever2', 'Fever');
+  seedInput(sqlite, browseTap.id, browseTap.body, browseTap.type, browseTap.raw_payload);
+  await run('greeting', 'hi2');
+  await run('symptom', 'fever2');
+  await run('tap', browseTap.id);
+  assert.equal(messages('greeting').length, 1);
+  assert.match(messages('greeting')[0].body.text, /^Hello! Welcome to Vydy/);
+  assert.equal(messages('symptom').length, 1);
+  for (const key of ['greeting', 'symptom']) {
+    assert.deepEqual(messages(key)[0].action.buttons.map(button => button.reply), [
+      { id: 'vydy:menu:full', title: 'Browse Products' },
+      { id: 'vydy:menu:siddha', title: 'Siddha Classics' },
+      { id: 'vydy:menu:request', title: 'Request a Product' }
+    ]);
+  }
+  assert.deepEqual(messages('tap').map(message => message.type), ['list', 'button']);
+  assert.equal(model.mock.callCount(), 0);
+  assert.equal(network.mock.callCount(), 0);
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM orders').get().n, 0);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE dedupe_key LIKE 'out_review%'").get().n, 0);
+});
+
+test('gateway discards menus on empty orders, after native tool calls, and with disabled policy', async t => {
+  const { sqlite, env } = setup(t);
+  const native = parts => Response.json({ candidates: [{ content: { parts } }] });
+  const emptyOrder = { intent: 'order', items: [], issues: [], menuAction: { mode: 'full' } };
+  const order = { intent: 'order', items: [{ rawName: 'Kabasura Kudineer', sourceMessageIds: ['mixed'] }], issues: [] };
+  let step = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const body = JSON.parse(init.body);
+    step++;
+    if (step === 1) return native([{ text: JSON.stringify(emptyOrder) }]);
+    if (step === 2) return native([{ functionCall: { name: toolName, args: { mode: 'full' } } }]);
+    if (step === 3) {
+      assert.equal(body.contents.at(-1).parts[0].functionResponse.response.messages.length, 2);
+      return native([{ text: JSON.stringify(order) }]);
+    }
+    assert.equal(body.tools, undefined);
+    assert.doesNotMatch(body.systemInstruction.parts[0].text, /send_whatsapp_product_menu|"menuAction":/);
+    return native([{ text: JSON.stringify(step === 4 ? { ...enquiry, menuAction: { mode: 'nonsense' } } : emptyOrder) }]);
+  });
+  const extract = (messages, menuPolicy) => AIGatewayService.extract(env, { customerWaId: customer, messages, menuPolicy });
+  const { menuAction, ...expected } = emptyOrder;
+  assert.deepEqual(await extract(conversation('Not sure which item')), expected);
+  assert.deepEqual(await extract(conversation('Can I see your range?')), order);
+  assert.deepEqual(await extract([browseTap], 'disabled'), enquiry);
+  seedInput(sqlite, 'tap', browseTap.body, 'interactive', browseTap.raw_payload);
+  seedInput(sqlite, 'mixed', 'Kabasura Kudineer 2 bottles');
+  const result = await OrderProcessor.processBatch(env.DB, env, 'mixed', customer, ['tap', 'mixed']);
+  assert.equal(result.status, 'other_handled');
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM orders').get().n, 0);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE dedupe_key = 'mixed_menu_0'").get().n, 0);
+  const guidance = sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_other_mixed'").get();
+  assert.match(JSON.parse(guidance.payload_json).interactive.body.text, /^To place an order/);
+  assert.equal(step, 5);
+});
+
+test('current replies fit before draft and oversized history; historical media is explicitly unavailable', async t => {
+  const { env } = setup(t);
+  const current = { ...conversation('2 packs please')[0], id: 'answer', created_at: 3 };
+  const media = { id: 'draft-photo', direction: 'inbound', type: 'image', body: 'IMG_2345.jpg', created_at: 1 };
+  const { userParts } = await AIGatewayService.buildRequest(env, {
+    customerWaId: customer, messages: [current, current],
+    draftContext: { question: 'How many packs?', verifiedItems: [{ name: 'Triphala', quantity: 1 }], sources: [media, media] },
+    recentContext: [current, media, { id: 'history', direction: 'inbound', body: 'x'.repeat(30000), created_at: 2 }]
+  });
+  const text = userParts[0].text;
+  assert.ok(text.length <= 15000);
+  assert.equal(text.match(/2 packs please/g).length, 1);
+  assert.equal(text.match(/draft-photo/g).length, 1);
+  assert.match(text, /Unresolved question: How many packs\?/);
+  assert.match(text, /Verified draft items: \[{"name":"Triphala"/);
+  assert.match(text, /Prior attachment was not re-attached/);
+  assert.doesNotMatch(text, /IMG_2345\.jpg/);
+});
+
 test('Workers AI JSON uses menuAction when present and infers it from enquiries when omitted', async t => {
   const { env } = setup(t);
   delete env.AI_GATEWAY_API_KEY;
   let modelResult = { ...enquiry, menuAction: { mode: 'siddha' } };
+  let calls = 0;
   env.AI = { run: async (model, request) => {
+    calls++;
     assert.equal(model, '@cf/google/gemma-4-26b-a4b-it');
-    assert.match(request.messages[0].content, /"menuAction": \{"mode": "full"/);
+    if (modelResult.intent === 'order') assert.doesNotMatch(request.messages[0].content, /send_whatsapp_product_menu/);
+    else assert.match(request.messages[0].content, /"menuAction": \{"mode": "full"/);
     return { response: JSON.stringify(modelResult) };
   } };
   const extract = (...texts) => AIGatewayService.extract(env, { customerWaId: customer, messages: conversation(...texts) });
   assert.equal((await extract('Show me what is in the Siddha collection')).menuAction.mode, 'siddha');
   modelResult = { ...enquiry, menuAction: { mode: 'product' } };
-  assert.equal((await extract('Hello')).menuAction.mode, 'full');
+  assert.equal((await extract('Could I see your range?')).menuAction.mode, 'full');
   modelResult = enquiry;
   assert.deepEqual((await extract('What else do you have?', 'Now')).menuMessages.map(item => item.type), ['list', 'button']);
   assert.match((await extract('do you have Ashwagandha?')).menuMessages[0].body.text, /Ashwagandhadi Lehyam/);
+  assert.equal(calls, 2, 'deterministic enquiries bypass Workers AI');
   const order = { intent: 'order', items: [
     { rawName: 'Rathakkuraivu', quantity: 1, sourceMessageIds: ['message-1'] },
     { rawName: 'Narai', quantity: 1, packSize: { value: 500, unit: 'ml' }, sourceMessageIds: ['message-1'] }
@@ -314,10 +551,10 @@ test('Gemini keeps a successful menu tool result when the follow-up is prose', a
   assert.deepEqual(result.menuMessages.map(item => item.type), ['list', 'button']);
 });
 
-test('order processing queues shortcuts for general enquiries and infers menus for plain enquiry or other results', async t => {
+test('order processing queues shortcuts for general enquiries and resolves clear menus before inference', async t => {
   const { sqlite, env } = setup(t);
   let extraction = enquiry;
-  t.mock.method(AIGatewayService, 'extract', async () => extraction);
+  const model = t.mock.method(AIGatewayService, 'extract', async () => extraction);
   const process = async (id, body) => {
     seedInput(sqlite, id, body);
     return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
@@ -333,7 +570,11 @@ test('order processing queues shortcuts for general enquiries and infers menus f
   assert.equal((await process('discovery', 'What else do you have? Now')).status, 'menu_handled');
   extraction = { ...enquiry, intent: 'other' };
   assert.equal((await process('other', 'what do you sell?')).status, 'menu_handled');
-  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 5);
+  assert.equal((await process('unclear', 'Following up on my previous message.')).status, 'other_handled');
+  const other = sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_other_unclear'").get();
+  assert.match(JSON.parse(other.payload_json).interactive.body.text, /^To place an order/);
+  assert.equal(model.mock.callCount(), 2);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 6);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM orders').get().n, 0);
 });
 
@@ -352,7 +593,7 @@ test('menu question, taps and typed availability run through extraction, outbox 
   seedInput(sqlite, 'question', menuQuestion, 'text', null, initial);
   assert.equal((await process('batch_first', 'question')).status, 'menu_handled');
   assert.equal((await process('batch_first', 'question')).status, 'menu_handled');
-  assert.equal(modelCalls, 1);
+  assert.equal(modelCalls, 0);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM admin_events WHERE event_type = 'customer.product_menu_queued'").get().n, 1);
   const firstEntries = entries('batch_first');
   assert.deepEqual(firstEntries.map(row => row.dedupe_key), ['batch_first_menu_0', 'batch_first_menu_1']);
@@ -360,6 +601,8 @@ test('menu question, taps and typed availability run through extraction, outbox 
   const beforeMock = network.mock.callCount();
   assert.equal((await OutboxService.processPending(env.DB, env)).sent, 2);
   assert.equal(network.mock.callCount(), beforeMock);
+  const dispatchOrder = sqlite.prepare("SELECT raw_payload FROM messages WHERE direction = 'outbound' ORDER BY rowid").all();
+  assert.deepEqual(dispatchOrder.map(row => JSON.parse(row.raw_payload).interactive.type), ['list', 'button']);
   const sent = sqlite.prepare("SELECT * FROM messages WHERE id = ?").get(`mock_out_${firstEntries[0].id}`);
   assert.match(sent.body, /demo prices/);
   assert.equal(JSON.parse(sent.raw_payload).mock, true);
@@ -376,7 +619,7 @@ test('menu question, taps and typed availability run through extraction, outbox 
     assert.equal((await process(batch, message.wamid)).status, 'menu_handled');
     assert.equal(entries(batch).length, 1);
   }
-  assert.equal(modelCalls, 1, 'known tap IDs route without relying on model inference');
+  assert.equal(modelCalls, 0, 'known tap IDs route without relying on model inference');
   assert.equal(JSON.parse(entries('focused')[0].payload_json).interactive.action.sections[0].title, 'Siddha Classics');
   assert.match(JSON.parse(entries('details')[0].payload_json).interactive.body.text, /Kabasura Kudineer Chooranam/);
 
@@ -402,4 +645,298 @@ test('menu question, taps and typed availability run through extraction, outbox 
   seedInput(sqlite, 'typed', 'Thippili Rasayanam', 'text', null, initial + 12);
   assert.equal((await process('typed', 'typed')).status, 'menu_handled');
   assert.match(JSON.parse(entries('typed')[0].payload_json).interactive.body.text, /Thippili Rasayanam\n₹220/);
+});
+
+test('unitless purchase: "2 triphala" after show menu and Browse Products tap triggers extraction', async t => {
+  const { sqlite, env } = setup(t);
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    assert.equal(input.menuPolicy, 'disabled', 'menuPolicy must be disabled for purchases');
+    return {
+      intent: 'order',
+      items: [{ rawName: 'Triphala Churna', quantity: 2, sourceMessageIds: ['unitless-msg'] }],
+      issues: []
+    };
+  });
+  seedInput(sqlite, 'menu-q', 'show menu');
+  seedInput(sqlite, 'unitless-msg', '2 triphala');
+  const result = await OrderProcessor.processBatch(env.DB, env, 'unitless_menu', customer, ['menu-q', 'unitless-msg']);
+  assert.equal(result.status, 'placed');
+  assert.equal(model.mock.callCount(), 1);
+
+  model.mock.mockImplementation(async (_env, input) => {
+    assert.equal(input.menuPolicy, 'disabled', 'menuPolicy must be disabled for Browse tap + purchase');
+    return {
+      intent: 'order',
+      items: [{ rawName: 'Triphala Churna', quantity: 2, sourceMessageIds: ['unitless-tap'] }],
+      issues: []
+    };
+  });
+  const browseTap2 = {
+    id: 'tap2',
+    type: 'interactive',
+    body: 'Browse Products',
+    raw_payload: JSON.stringify(ycloudReply('tap2', 'button_reply', { id: 'vydy:menu:full', title: 'Browse Products' }))
+  };
+  seedInput(sqlite, browseTap2.id, browseTap2.body, browseTap2.type, browseTap2.raw_payload);
+  seedInput(sqlite, 'unitless-tap', '2 triphala');
+  const result2 = await OrderProcessor.processBatch(env.DB, env, 'unitless_tap', customer, [browseTap2.id, 'unitless-tap']);
+  assert.equal(result2.status, 'placed');
+  assert.equal(model.mock.callCount(), 2);
+});
+
+test('ordered product commands ground only dedicated clauses, including mixed media batches', async t => {
+  const { sqlite, env } = setup(t);
+  env.MEDIA_BUCKET = { get: async () => ({ size: 1, arrayBuffer: async () => new ArrayBuffer(1) }) };
+  let items = [];
+  t.mock.method(AIGatewayService, 'extract', async () => ({ intent: 'order', items, issues: [] }));
+  const run = async (id, body, names, mediaBody) => {
+    seedInput(sqlite, id, body);
+    if (mediaBody !== undefined) {
+      seedInput(sqlite, `${id}-photo`, mediaBody, 'image');
+      sqlite.prepare("UPDATE messages SET media_r2_key = 'photo', media_mime = 'image/jpeg' WHERE id = ?").run(`${id}-photo`);
+    }
+    items = names.map(([rawName, estimatedUnitPricePaise, source = id]) => ({
+      rawName, quantity: 2, estimatedUnitPricePaise, sourceMessageIds: [source]
+    }));
+    const result = await OrderProcessor.processBatch(env.DB, env, id, customer, mediaBody === undefined ? [id] : [id, `${id}-photo`]);
+    const billed = result.status === 'placed' ? sqlite.prepare('SELECT raw_input_name, unit_price_paise FROM order_items WHERE order_id = ? ORDER BY rowid')
+      .all(result.orderId).map(row => [row.raw_input_name, row.unit_price_paise]) : [];
+    if (result.status === 'clarification_needed') sqlite.prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?").run(result.orderId);
+    return [result.status, billed];
+  };
+  assert.deepEqual(await run('late-no', "Please send 2 Triphala. Actually, don't send Triphala", [['Triphala', 5000]]), ['other_handled', []]);
+  assert.deepEqual(await run('late-yes', "Don't send Triphala. Send 2 Triphala", [['Triphala', 5000]]), ['placed', [['Triphala', 5000]]]);
+  assert.deepEqual(await run('variant', "Don't send Herbal Sleep Balm. Send Herbal Sleep Balm Advanced",
+    [['Herbal Sleep Balm', 5000], ['Herbal Sleep Balm Advanced', 9000]]), ['placed', [['Herbal Sleep Balm Advanced', 9000]]]);
+  assert.deepEqual(await run('cross', 'Send 2 Blue Notebook. Send 2 Red Pen', [['Blue Pen', 5000], ['Red Pen', 9000]]),
+    ['clarification_needed', []]);
+  assert.deepEqual(await run('stock', 'Do you stock Triphala? Send 2 Dolo', [['Triphala', 5000], ['Dolo', 9000]]),
+    ['placed', [['Dolo', 9000]]]);
+  assert.deepEqual(await run('strength', 'Send Dolo 500 mcg', [['Dolo', 5000], ['Dolo 500 mg', 5000], ['Red Pen', 9000, 'strength-photo']], ''),
+    ['clarification_needed', []]);
+  assert.deepEqual(await run('duplicate-price', 'Herbal Elixir Rs. 1,500', [['Herbal Elixir', 150000], ['Herbal Elixir', 5000]]),
+    ['placed', [['Herbal Elixir', 150000]]]);
+  assert.deepEqual(await run('caption', '', [['Herbal Elixir', 5000, 'caption-photo']], 'Herbal Elixir Rs. 1,500'),
+    ['clarification_needed', []]);
+  assert.deepEqual(await run('blanket', 'Do not send anything in the image', [['Red Pen', 9000, 'blanket-photo']], ''),
+    ['other_handled', []]);
+});
+
+test('negated order keeps a paired stock enquiry and dose reports never become purchases', () => {
+  const classify = text => classifyConversationalBatch(conversation(text));
+  assert.deepEqual(classify("Don't send 2 Triphala, do you stock Triphala Churna?"),
+    { kind: 'menu', action: { mode: 'requested_product', product_name: 'Triphala Churna' } });
+  for (const text of ['She takes 2 Dolo tablets for fever', 'Her dose: 2 tablets for fever']) {
+    assert.equal(classify(text).kind, 'symptom');
+  }
+  for (const text of ['takes 2 Dolo tablets', 'Dose: 2 tablets']) assert.notEqual(classify(text).kind, 'purchase');
+});
+
+test('draft removal is durable; an unscoped quantity or mismatched standalone price cannot place a draft', async t => {
+  const { sqlite, env } = setup(t);
+  const now = Math.floor(Date.now() / 1000);
+  const order = sqlite.prepare(`INSERT INTO orders (id, customer_wa_id, batch_key, status, notes, created_at, updated_at)
+    VALUES (?, ?, ?, 'clarification_needed', ?, ?, ?)`);
+  const item = sqlite.prepare(`INSERT INTO order_items
+    (id, order_id, name, raw_input_name, quantity, unit_price_paise, tax_paise, total_paise, price_source, gst_rate, created_at)
+    VALUES (?, ?, ?, ?, 1, 150000, 0, 150000, 'demo_estimate', 0, ?)`);
+  const seedDraft = (id, notes, names) => {
+    order.run(id, customer, `original-${id}`, notes, now, now);
+    names.forEach((name, index) => item.run(`${id}-${index}`, id, name, name, now));
+  };
+  let extracted = [];
+  const model = t.mock.method(AIGatewayService, 'extract', async () => ({ intent: 'order', items: extracted, issues: [] }));
+  const run = async (id, text, names, price) => {
+    seedInput(sqlite, id, text);
+    extracted = names.map(rawName => ({ rawName, quantity: 2, estimatedUnitPricePaise: price, sourceMessageIds: [id] }));
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  seedDraft('quantity-draft', 'Please clarify the quantity for "Triphala"; Please clarify the quantity for "Ashwagandha"', ['Triphala', 'Ashwagandha']);
+  assert.equal((await run('bare-two', '2', ['Triphala', 'Ashwagandha'], 150000)).status, 'clarification_needed');
+  assert.deepEqual(sqlite.prepare("SELECT quantity FROM order_items WHERE order_id = 'quantity-draft' ORDER BY rowid").all().map(row => row.quantity), [1, 1]);
+  const calls = model.mock.callCount();
+  assert.equal((await run('remove-triphala', "Don't send Triphala", [], 0)).status, 'clarification_needed');
+  assert.equal(model.mock.callCount(), calls);
+  assert.deepEqual(sqlite.prepare("SELECT raw_input_name FROM order_items WHERE order_id = 'quantity-draft'").all().map(row => row.raw_input_name), ['Ashwagandha']);
+  assert.ok(sqlite.prepare("SELECT cursor_id FROM admin_events WHERE cursor_id LIKE 'evt_draft_resolve_quantity-draft%'").get());
+  const placed = await run('remaining-two', '2', ['Ashwagandha'], 150000);
+  assert.equal(placed.status, 'placed');
+  assert.deepEqual(sqlite.prepare("SELECT raw_input_name FROM order_items WHERE order_id = 'quantity-draft'").all().map(row => row.raw_input_name), ['Ashwagandha']);
+
+  seedDraft('price-draft', 'Please clarify the price for "Herbal Elixir"', ['Herbal Elixir']);
+  for (const [id, text] of [['rupee-price', '₹1,500'], ['rs-price', 'Rs. 1,500']]) {
+    assert.equal((await run(id, text, ['Herbal Elixir'], 5000)).status, 'clarification_needed');
+    assert.equal(sqlite.prepare("SELECT unit_price_paise FROM order_items WHERE order_id = 'price-draft'").get().unit_price_paise, 150000);
+  }
+  assert.equal((await run('remove-last', "Don't send Herbal Elixir", [], 0)).status, 'cancelled');
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM order_items WHERE order_id = 'price-draft'").get().n, 0);
+});
+
+test('markerless replay matches the full source set and expected order status (rejects superset and partial)', async t => {
+  const { sqlite, env } = setup(t);
+  const now = Math.floor(Date.now() / 1000);
+  seedInput(sqlite, 'replay-a', 'first');
+  seedInput(sqlite, 'replay-b', 'second');
+  seedInput(sqlite, 'replay-c', 'third');
+  const insert = sqlite.prepare(`INSERT INTO orders (id, customer_wa_id, batch_key, status, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)`);
+  const link = sqlite.prepare('INSERT INTO order_messages (order_id, message_id, created_at) VALUES (?, ?, ?)');
+  for (const [id, status, offset, ids] of [
+    ['superset', 'clarification_needed', 3, ['replay-a', 'replay-b', 'replay-c']],
+    ['partial', 'clarification_needed', 1, ['replay-a']],
+    ['wrong-status', 'placed', 2, ['replay-a', 'replay-b']]
+  ]) {
+    insert.run(id, customer, `original-${id}`, status, now + offset, now + offset);
+    ids.forEach(message => link.run(id, message, now));
+  }
+  await OutboxService.enqueue(env.DB, { dedupeKey: 'out_clarification_replay', customerWaId: customer,
+    payload: { to: customer, type: 'text', text: 'Clarify' } });
+  // Superset, partial, and wrong-status must NOT hijack ['replay-a', 'replay-b']
+  assert.deepEqual(await OrderProcessor.processBatch(env.DB, env, 'replay', customer, ['replay-a', 'replay-b']),
+    { success: true, status: 'clarification_needed' });
+  // Exact source set matches
+  insert.run('correct', customer, 'original-correct', 'clarification_needed', now, now);
+  ['replay-a', 'replay-b'].forEach(message => link.run('correct', message, now));
+  assert.deepEqual(await OrderProcessor.processBatch(env.DB, env, 'replay', customer, ['replay-a', 'replay-b']),
+    { success: true, orderId: 'correct', status: 'clarification_needed' });
+  insert.run('exact', customer, 'replay', 'clarification_needed', now, now);
+  const replay = () => OrderProcessor.processBatch(env.DB, env, 'replay', customer, ['replay-a', 'replay-b']);
+  assert.equal((await replay()).orderId, 'correct', 'batch key alone is insufficient');
+  for (const id of ['replay-a', 'replay-b', 'replay-c']) link.run('exact', id, now);
+  assert.equal((await replay()).orderId, 'correct', 'batch key with a superset is insufficient');
+  sqlite.prepare("DELETE FROM order_messages WHERE order_id = 'exact' AND message_id = 'replay-c'").run();
+  sqlite.prepare("UPDATE orders SET status = 'placed' WHERE id = 'exact'").run();
+  assert.equal((await replay()).orderId, 'correct', 'batch key with a different status is insufficient');
+  sqlite.prepare("UPDATE orders SET status = 'clarification_needed' WHERE id = 'exact'").run();
+  assert.deepEqual(await OrderProcessor.processBatch(env.DB, env, 'replay', customer, ['replay-a', 'replay-b']),
+    { success: true, orderId: 'exact', status: 'clarification_needed' });
+});
+
+test('case-insensitive unitless purchases, past-intake exclusion, advice enquiries, and symptom negation reset', () => {
+  const classify = (...texts) => classifyConversationalBatch(conversation(...texts));
+  for (const text of ['2 triphala', '2 Triphala', 'Two Dolo', 'two dolo']) {
+    assert.equal(classify(text).kind, 'purchase', text);
+  }
+  for (const text of [
+    'I have fever; I took 2 tablets',
+    'I took 2 tablets for fever',
+    'I had 2 tablets for headache',
+    'I take 2 tablets daily for fever',
+    'Can you send 2 options for fever?',
+    'I have fever for 2 days',
+    'I want advice for fever',
+    'I want some advice for fever',
+    'I need a remedy for cough',
+    'No fever, still coughing',
+    'No fever, coughing since yesterday',
+    'no fever, sneezing all day',
+    'no fever, having headache',
+    'Do you stock Triphala and I have fever'
+  ]) {
+    assert.equal(classify(text).kind, 'symptom', text);
+  }
+  for (const text of ['taking 2 capsules daily', 'using 2 drops', '2 suggestions', '2 choices', '2 remedies', '2 recommendations']) {
+    assert.notEqual(classify(text).kind, 'purchase', text);
+  }
+  assert.deepEqual(classify('Do you stock Cold and Cough Syrup?'), {
+    kind: 'menu',
+    action: { mode: 'requested_product', product_name: 'Cold and Cough Syrup' }
+  });
+  const recentPrompt = [{ direction: 'outbound', body: PRODUCT_NAME_PROMPT }];
+  for (const text of ['show menu', 'menu', 'browse products']) {
+    assert.deepEqual(classifyConversationalBatch(conversation(text), recentPrompt), { kind: 'menu', action: { mode: 'full' } }, text);
+  }
+  assert.equal(classifyConversationalBatch(conversation('Can you send 2 options for fever?'), recentPrompt).kind, 'symptom');
+  assert.equal(classify('Do you stock Triphala and my child has fever').kind, 'symptom');
+  assert.equal(classify("Do you stock Triphala and I've had a fever?").kind, 'symptom');
+  assert.equal(classify('She has fever and is on 2 tablets').kind, 'symptom');
+  assert.equal(classify("She's on 2 tablets for fever").kind, 'symptom');
+  assert.equal(classify('Her dose is 2 tablets for fever').kind, 'symptom');
+  assert.equal(classify('prescribed 2 tablets for fever').kind, 'symptom');
+  assert.equal(classify('No fever, cough or headache today').kind, 'unclassified');
+  assert.equal(classify('No fever, cough or vomiting today').kind, 'unclassified');
+  for (const text of ["Don't send 2 Triphala", 'Don’t send 2 Triphala', "Don't send 2 Triphala and 3 Dolo", "Don't send 2 Triphala or 3 Dolo", 'Do not order 2 Triphala', 'Cancel 2 Triphala']) {
+    assert.equal(classify(text).kind, 'negated_order', text);
+    assert.equal(classifyConversationalBatch(conversation(text), recentPrompt).kind, 'negated_order', `after prompt: ${text}`);
+  }
+  assert.equal(classify("Don't send 2 Triphala, send 3 Dolo").kind, 'purchase');
+  assert.equal(classify("Don't send 2 Triphala, could you send 3 Dolo?").kind, 'purchase');
+  assert.deepEqual(classifyConversationalBatch([browseTap, ...conversation('Hi')]), {
+    kind: 'menu',
+    action: { mode: 'full' },
+    tap: true
+  });
+  assert.equal(classify('I have no fever, cough or headache').kind, 'unclassified');
+  assert.equal(classify('no fever, still no cough').kind, 'unclassified');
+});
+
+test('"Cold and Cough Syrup" after PRODUCT_NAME_PROMPT resolves as requested_product', () => {
+  const recent = [{ direction: 'outbound', body: PRODUCT_NAME_PROMPT }];
+  const result = classifyConversationalBatch(conversation('Cold and Cough Syrup'), recent);
+  assert.equal(result.kind, 'menu', 'product-form keyword must override symptom test');
+  assert.deepEqual(result.action, { mode: 'requested_product', product_name: 'Cold and Cough Syrup' });
+  for (const name of ['Herbal Pain Balm', 'Neem Oil', 'Triphala Churna', 'Ashwagandha Tablets', 'Tulsi Drops']) {
+    const result = classifyConversationalBatch(conversation(name), recent);
+    assert.equal(result.kind, 'menu', `${name} must resolve as requested_product`);
+  }
+});
+
+test('"Do you stock Triphala?" + "I have fever" includes clinician safety notice', () => {
+  const result = classifyConversationalBatch(conversation('Do you stock Triphala?', 'I have fever'));
+  assert.equal(result.kind, 'symptom', 'coalesced enquiry+symptom must trigger symptom card for clinician safety');
+});
+
+test('negation scope: comma-separated symptoms in negated clause are all negated', () => {
+  const classify = (...texts) => classifyConversationalBatch(conversation(...texts));
+  assert.equal(classify('I have no fever, cough or headache').kind, 'unclassified');
+  assert.equal(classify('no fever or cough').kind, 'unclassified');
+  assert.equal(classify('no fever, but I have a cough').kind, 'symptom');
+  assert.equal(classify('no fever and I have a cough').kind, 'symptom');
+});
+
+test('same-second messages preserve caller-supplied chronological order in buildRequest', async t => {
+  const { env } = setup(t);
+  const ts = Math.floor(Date.now() / 1000);
+  const messages = [
+    { id: 'z_msg', direction: 'inbound', type: 'text', body: 'First message', created_at: ts },
+    { id: 'a_msg', direction: 'inbound', type: 'text', body: 'Second message', created_at: ts }
+  ];
+  const { userParts } = await AIGatewayService.buildRequest(env, { customerWaId: customer, messages });
+  const text = userParts[0].text;
+  const firstIdx = text.indexOf('First message');
+  const secondIdx = text.indexOf('Second message');
+  assert.ok(firstIdx >= 0 && secondIdx >= 0, 'both messages must be present in the prompt');
+  assert.ok(firstIdx < secondIdx, 'First message must appear before Second message in the prompt (not sorted by id)');
+});
+
+test('Indian lakh/crore comma normalization, product-scoped cancel/remove, blanket media negation, and doctor/prescription intake', () => {
+  assert.equal(normalizeOrderText('Rs. 1,50,000'), 'Rs 150000');
+  assert.equal(normalizeOrderText('₹1,50,000'), '₹150000');
+  assert.equal(normalizeOrderText('₹1,00,00,000.50'), '₹10000000.50');
+  assert.equal(normalizeOrderText('Send 2 Blue Notebook, Red Pen'), 'Send 2 Blue Notebook, Red Pen');
+  assert.equal(normalizeOrderText('Order 1,2,3'), 'Order 1,2,3');
+
+  const classify = (...texts) => classifyConversationalBatch(conversation(...texts));
+  for (const text of [
+    'Cancel Triphala',
+    'Remove Triphala',
+    'Cancel it',
+    'Remove it',
+    'Cancel both',
+    'Cancel them',
+    "Don't send them",
+    "Wait don't send Triphala",
+    "Do not send what's in the image",
+    "don't send the attachment",
+    "don't send what's in the photo",
+    "don't send what's in the picture"
+  ]) {
+    assert.equal(classify(text).kind, 'negated_order', text);
+  }
+  for (const text of [
+    'Doctor told me to take 2 tablets',
+    'prescribed me to take 2 tablets'
+  ]) {
+    assert.equal(classify(text).kind, 'symptom', text);
+  }
 });

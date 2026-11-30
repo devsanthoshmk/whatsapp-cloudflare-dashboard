@@ -62,7 +62,11 @@ function createMockDb({ catalogRows = [], orders = [] } = {}) {
       async all() {
         const q = sql.toLowerCase();
         if (q.includes('from messages where id in')) {
-          return { results: bound.map(id => ({ id, customer_wa_id: 'wa_demo', direction: 'inbound', type: 'text', body: 'test', created_at: Math.floor(Date.now() / 1000) })) };
+          const bodies = {
+            msg_dolo: 'Order Dolo 650', msg_dolo2: 'Order Dolo 650', msg_q1: 'Order Dolo 650',
+            msg_nb: 'Order blue notebook', msg_enq: 'Can someone help me?', msg_unid: 'Order an item'
+          };
+          return { results: bound.map(id => ({ id, customer_wa_id: 'wa_demo', direction: 'inbound', type: 'text', body: bodies[id] ?? '', created_at: Math.floor(Date.now() / 1000) })) };
         }
         if (q.includes('from messages where customer_wa_id')) return { results: [] };
         if (q.includes('from product_catalog where (lower(name) like')) {

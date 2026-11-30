@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CustomerOrdersDO } from '../src/durable-objects/customer-orders.ts';
 import { AIGatewayService } from '../src/services/ai-gateway.ts';
+import { OrderProcessor } from '../src/services/order-processor.ts';
 import { handleGetAutomationStatus } from '../src/handlers/orders-api.ts';
 import { handlePostOrderRetry } from '../src/handlers/orders-api.ts';
 
@@ -45,22 +46,14 @@ function createRealD1() {
         return createPreparedStatement(sql, params);
       },
       async first() {
-        try {
-          const stmt = sqlite.prepare(sql);
-          const row = stmt.get(...bound);
-          return row || null;
-        } catch {
-          return null;
-        }
+        const stmt = sqlite.prepare(sql);
+        const row = stmt.get(...bound);
+        return row || null;
       },
       async all() {
-        try {
-          const stmt = sqlite.prepare(sql);
-          const results = stmt.all(...bound);
-          return { results };
-        } catch {
-          return { results: [] };
-        }
+        const stmt = sqlite.prepare(sql);
+        const results = stmt.all(...bound);
+        return { results };
       },
       async run() {
         const stmt = sqlite.prepare(sql);
@@ -271,6 +264,75 @@ test('Retry pipeline: DO /retry enqueues, alarm processes, same order updated to
 // Test 2: Concurrent retries — first 202, second 409 from optimistic lock
 // ---------------------------------------------------------------------------
 
+test('Empty admin retry commits review once and the DO resumes cleanup without running AI again', async t => {
+  const d1 = createRealD1();
+  const env = makeEnv(d1);
+  const waId = '919100000133';
+  const orderId = 'retry-empty-order';
+  const batchKey = 'retry_empty_rev2';
+  const messageIds = ['retry-empty-message'];
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: messageIds[0], body: 'Hey' }] });
+  seedFailedOrder(d1, { orderId, waId, batchKey: 'empty-original', messageIds });
+  d1.sqlite.prepare("UPDATE orders SET status = 'processing', revision = 2 WHERE id = ?").run(orderId);
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    assert.equal(input.menuPolicy, 'disabled');
+    return { intent: 'order', items: [], issues: [], menuAction: { mode: 'full' } };
+  });
+  const storage = createMockDOStorage();
+  const instance = new CustomerOrdersDO({ storage }, env);
+  const queued = await instance.fetch(new Request('http://do/retry', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderId, customerWaId: waId, batchKey, messageIds, revision: 2 })
+  }));
+  assert.equal(queued.status, 202);
+  const process = () => OrderProcessor.processBatch(d1, env, batchKey, waId, messageIds, orderId);
+  const outcome = { success: true, orderId, status: 'review_required' };
+  assert.deepEqual(await process(), outcome);
+  assert.ok((await storage.get('retry_queue'))[batchKey]);
+  const event = d1.sqlite.prepare('SELECT event_type, details_json FROM admin_events WHERE cursor_id = ?').get(`evt_batch_terminal_${batchKey}`);
+  assert.equal(event.event_type, 'order.review_required');
+  assert.equal(JSON.parse(event.details_json).orderId, orderId);
+  assert.equal(d1.sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(orderId).status, 'review_required');
+  assert.equal(d1.sqlite.prepare('SELECT dedupe_key FROM outbox').get().dedupe_key, `out_review_${batchKey}`);
+  // A legacy transaction may have committed the exact reply but no batch marker.
+  d1.sqlite.prepare('DELETE FROM admin_events WHERE cursor_id = ?').run(`evt_batch_terminal_${batchKey}`);
+  d1.sqlite.prepare("UPDATE orders SET status = 'processing' WHERE id = ?").run(orderId);
+  assert.deepEqual(await process(), outcome);
+  d1.sqlite.prepare("UPDATE orders SET status = 'review_required' WHERE id = ?").run(orderId);
+  await new CustomerOrdersDO({ storage }, env).alarm();
+  assert.equal(model.mock.callCount(), 1);
+  assert.equal((await storage.get('retry_queue'))[batchKey], undefined);
+  assert.equal(d1.sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE dedupe_key = ?").get(`out_review_${batchKey}`).n, 1);
+});
+
+test('Admin retry enquiry atomically cancels the order and writes only interactive shortcuts', async t => {
+  const d1 = createRealD1();
+  const env = makeEnv(d1);
+  const waId = '919100000134';
+  const orderId = 'retry-enquiry-order';
+  const key = 'retry_enquiry_rev2';
+  const messageIds = ['retry-enquiry-message'];
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: messageIds[0], body: 'Fever' }] });
+  seedFailedOrder(d1, { orderId, waId, batchKey: 'enquiry-original', messageIds });
+  d1.sqlite.prepare("UPDATE orders SET status = 'processing', revision = 2 WHERE id = ?").run(orderId);
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    assert.equal(input.menuPolicy, 'disabled');
+    return { intent: 'enquiry', items: [], issues: [], menuAction: { mode: 'full' } };
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId),
+      { success: true, orderId, status: 'enquiry_handled' });
+  }
+  assert.equal(model.mock.callCount(), 1);
+  assert.equal(d1.sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(orderId).status, 'cancelled');
+  const row = d1.sqlite.prepare('SELECT dedupe_key, message_type, payload_json FROM outbox').get();
+  assert.equal(row.dedupe_key, `out_enquiry_${key}`);
+  assert.equal(row.message_type, 'interactive');
+  assert.equal(JSON.parse(row.payload_json).interactive.type, 'button');
+  assert.equal(d1.sqlite.prepare('SELECT event_type FROM admin_events WHERE cursor_id = ?').get(`evt_batch_terminal_${key}`).event_type,
+    'customer.enquiry_received');
+});
+
 test('Concurrent retries: first gets 202, second gets 409 from optimistic lock', async () => {
   const d1 = createRealD1();
   const waId = '919100000002';
@@ -389,8 +451,8 @@ test('Normal batch and queued retry process serially without overlap', async () 
   seedCustomerAndMessages(d1, {
     waId,
     messageRows: [
-      { id: msgNormal, body: 'Order 1 Triphala normal' },
-      { id: msgRetry, body: 'Order 2 Triphala retry' }
+      { id: msgNormal, body: 'Order 1 Triphala' },
+      { id: msgRetry, body: 'Order 2 Triphala' }
     ]
   });
 
@@ -433,11 +495,11 @@ test('Normal batch and queued retry process serially without overlap', async () 
 
   let alarmCallCount = 0;
   const origExtract = AIGatewayService.extract;
-  AIGatewayService.extract = async () => {
+  AIGatewayService.extract = async (_env, input) => {
     alarmCallCount++;
     return {
       intent: 'order',
-      items: [{ rawName: 'Triphala Churna', quantity: 1, sourceMessageIds: [] }],
+      items: [{ rawName: 'Triphala Churna', quantity: input.messages[0].id === msgRetry ? 2 : 1, sourceMessageIds: input.messages.map(m => m.id) }],
       issues: []
     };
   };
@@ -481,7 +543,7 @@ test('Retry queue persists across DO instance restart (new instance, same storag
   const d1 = createRealD1();
   const waId = '919100000005';
   const msgId = 'wamid_persist_005';
-  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: msgId, body: 'Order Triphala persist test' }] });
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: msgId, body: 'Order Triphala' }] });
 
   const orderId = 'ord_persist_005';
   const origBatchKey = `batch_${waId}_persist`;
@@ -984,7 +1046,7 @@ test('Alarm resumes existing active_batch before taking new retry_queue entry', 
     processedBatchKey = msgs?.[0]?.id ?? null;
     return {
       intent: 'order',
-      items: [{ rawName: 'Triphala Churna', quantity: 1, sourceMessageIds: [] }],
+      items: [{ rawName: 'Triphala Churna', quantity: 1, sourceMessageIds: msgs.map(m => m.id) }],
       issues: []
     };
   };
@@ -1007,4 +1069,212 @@ test('Alarm resumes existing active_batch before taking new retry_queue entry', 
   } finally {
     AIGatewayService.extract = origExtract;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Test 11: Legacy cancelled enquiry retry with outbox key returns enquiry_handled
+// ---------------------------------------------------------------------------
+
+test('Legacy cancelled enquiry retry with outbox key returns enquiry_handled before legacy status', async t => {
+  const d1 = createRealD1();
+  const env = makeEnv(d1);
+  const waId = '919100000011';
+  const orderId = 'retry-legacy-enquiry';
+  const key = 'retry_legacy_enquiry_rev2';
+  const messageIds = ['retry-legacy-msg'];
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: messageIds[0], body: 'What is the price?' }] });
+  seedFailedOrder(d1, { orderId, waId, batchKey: 'legacy-orig', messageIds });
+  d1.sqlite.prepare("UPDATE orders SET status = 'processing', revision = 2 WHERE id = ?").run(orderId);
+
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    assert.equal(input.menuPolicy, 'disabled');
+    return { intent: 'enquiry', items: [], issues: [] };
+  });
+
+  // First run places the enquiry (writes outbox + terminal marker)
+  const result1 = await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId);
+  assert.equal(result1.status, 'enquiry_handled');
+  assert.equal(model.mock.callCount(), 1);
+
+  // Simulate a "legacy" state: terminal marker exists, outbox key exists, order is cancelled
+  const orderRow = d1.sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(orderId);
+  assert.equal(orderRow.status, 'cancelled');
+
+  // Delete the terminal marker to simulate legacy (pre-terminal-marker code)
+  d1.sqlite.prepare('DELETE FROM admin_events WHERE cursor_id = ?').run(`evt_batch_terminal_${key}`);
+
+  // Now the outbox key still exists so replay must return enquiry_handled via outbox check
+  const result2 = await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId);
+  assert.equal(result2.status, 'enquiry_handled', 'outbox key must take precedence over legacy cancelled status');
+  assert.equal(model.mock.callCount(), 1, 'AI must NOT be re-invoked');
+});
+
+// ---------------------------------------------------------------------------
+// Test 12: evt_batch_terminal marker path exercises the terminal event check
+// ---------------------------------------------------------------------------
+
+test('evt_batch_terminal marker is checked first and returns cached terminal result', async () => {
+  const d1 = createRealD1();
+  const env = makeEnv(d1);
+  const waId = '919100000012';
+  const key = 'terminal_marker_test';
+  const messageIds = ['terminal-test-msg'];
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: messageIds[0], body: 'Test' }] });
+
+  // Manually insert a terminal marker
+  const now = Math.floor(Date.now() / 1000);
+  d1.sqlite.prepare(`
+    INSERT INTO admin_events (cursor_id, event_type, entity_type, entity_id, customer_wa_id, details_json, created_at)
+    VALUES (?, 'customer.enquiry_received', 'batch', ?, ?, ?, ?)
+  `).run(`evt_batch_terminal_${key}`, key, waId, JSON.stringify({ terminalStatus: 'enquiry_handled', orderId: null }), now);
+
+  // processBatch must return the cached result without touching AI
+  const result = await OrderProcessor.processBatch(d1, env, key, waId, messageIds);
+  assert.equal(result.status, 'enquiry_handled');
+  assert.equal(result.success, true);
+});
+
+// ---------------------------------------------------------------------------
+// Test 13: Legacy placed retry replay returns placed (not review_required)
+// ---------------------------------------------------------------------------
+
+test('Legacy placed retry replay without terminal marker returns placed without re-running AI', async t => {
+  const d1 = createRealD1();
+  const env = makeEnv(d1);
+  const waId = '919100000013';
+  const orderId = 'retry-legacy-placed';
+  const key = 'retry_legacy_placed_rev2';
+  const messageIds = ['retry-legacy-placed-msg'];
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: messageIds[0], body: 'Order 1 Triphala' }] });
+  seedFailedOrder(d1, { orderId, waId, batchKey: 'legacy-placed-orig', messageIds });
+  d1.sqlite.prepare("UPDATE orders SET status = 'processing', revision = 2 WHERE id = ?").run(orderId);
+
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => ({
+    intent: 'order',
+    items: [{ rawName: 'Triphala Churna', quantity: 1, sourceMessageIds: input.messages.map(m => m.id) }],
+    issues: []
+  }));
+
+  const first = await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId);
+  assert.equal(first.status, 'placed');
+  assert.equal(first.orderId, orderId);
+  assert.equal(model.mock.callCount(), 1);
+
+  // Remove terminal marker to simulate an unmarked legacy placed retry order
+  d1.sqlite.prepare('DELETE FROM admin_events WHERE cursor_id = ?').run(`evt_batch_terminal_${key}`);
+
+  const replay = await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId);
+  assert.deepEqual(replay, { success: true, orderId, status: 'placed' });
+  assert.equal(model.mock.callCount(), 1, 'AI must NOT be re-invoked on legacy placed replay');
+});
+
+// ---------------------------------------------------------------------------
+// Test 14: Markerless clarification retry replay returns clarification_needed
+// ---------------------------------------------------------------------------
+
+test('direct markerless replay requires a terminal order, same customer and exact source messages', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  const env = makeEnv(d1);
+  const waId = '919100000015';
+  const foreign = '919100000016';
+  seedCustomerAndMessages(d1, { waId, messageRows: [
+    { id: 'first', body: 'Follow up' }, { id: 'second', body: 'Follow up' }, { id: 'outbound', body: 'Send 9 Dolo' }
+  ] });
+  d1.sqlite.exec("UPDATE messages SET direction = 'outbound' WHERE id = 'outbound'");
+  seedCustomerAndMessages(d1, { waId: foreign, messageRows: [{ id: 'foreign', body: 'Send 9 Dolo' }] });
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    assert.ok(input.messages.every(message => message.customer_wa_id === waId && message.direction === 'inbound'));
+    return { intent: 'other', items: [], issues: [] };
+  });
+  const cases = [
+    ['exact', waId, 'placed', ['first'], ['first'], 'placed'],
+    ['empty-mismatch', waId, 'placed', ['first'], [], 'no_messages'],
+    ['empty-exact', waId, 'placed', [], [], 'placed'],
+    ['outbound', waId, 'placed', ['first'], ['outbound'], 'no_messages'],
+    ['processing', waId, 'processing', ['first'], ['first'], 'other_handled'],
+    ['superset', waId, 'placed', ['first', 'second'], ['first'], 'other_handled'],
+    ['subset', waId, 'placed', ['first'], ['first', 'second'], 'other_handled'],
+    ['foreign-order', foreign, 'placed', ['first'], ['first'], 'other_handled'],
+    ['foreign-message', foreign, 'placed', ['foreign'], ['foreign'], 'no_messages']
+  ];
+  for (const [key, customer, status, linked, requested, expected] of cases) {
+    seedFailedOrder(d1, { orderId: key, waId: customer, batchKey: key, messageIds: linked });
+    d1.sqlite.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, key);
+    const result = await OrderProcessor.processBatch(d1, env, key, waId, requested);
+    assert.equal(result.status, expected, key);
+    assert.equal(result.orderId, expected === 'placed' ? key : undefined);
+  }
+  assert.equal(model.mock.callCount(), 4);
+});
+
+test('draft extraction excludes outbound and foreign messages even if linked to the draft', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  const env = makeEnv(d1);
+  const waId = '919100000017';
+  seedCustomerAndMessages(d1, { waId, messageRows: [
+    { id: 'draft-inbound', body: 'Blurry item' },
+    { id: 'draft-outbound', body: 'Send 9 Dolo' },
+    { id: 'draft-reply', body: 'Send 2 Dolo' }
+  ] });
+  seedCustomerAndMessages(d1, { waId: '919100000018', messageRows: [{ id: 'draft-foreign', body: 'Send 7 Aloe' }] });
+  d1.sqlite.exec("UPDATE messages SET direction = 'outbound' WHERE id = 'draft-outbound'");
+  seedFailedOrder(d1, { orderId: 'draft', waId, batchKey: 'original', messageIds: ['draft-inbound', 'draft-outbound', 'draft-foreign'] });
+  d1.sqlite.exec(`UPDATE orders SET status = 'clarification_needed',
+    notes = 'Could not identify one of the requested items ("unreadable"). Please clarify the product name.'
+    WHERE id = 'draft'`);
+  const model = t.mock.method(AIGatewayService, 'extract', async () => ({ intent: 'other', items: [], issues: [] }));
+  const result = await OrderProcessor.processBatch(d1, env, 'followup', waId, ['draft-reply', 'draft-outbound', 'draft-foreign']);
+  assert.equal(result.status, 'clarification_needed');
+  assert.equal(model.mock.callCount(), 1);
+  const [, input] = model.mock.calls[0].arguments;
+  assert.deepEqual(input.messages.map(message => message.id), ['draft-reply']);
+  assert.deepEqual(input.draftContext.sources.map(message => message.id), ['draft-inbound']);
+});
+
+test('Markerless clarification retry with existing out_clarification key returns clarification_needed without re-running AI', async t => {
+  const d1 = createRealD1();
+  const env = makeEnv(d1);
+  const waId = '919100000014';
+  const orderId = 'retry-legacy-clar';
+  const key = 'retry_legacy_clar_rev2';
+  const messageIds = ['retry-legacy-clar-msg'];
+  seedCustomerAndMessages(d1, { waId, messageRows: [{ id: messageIds[0], body: 'blurry order' }] });
+  seedFailedOrder(d1, { orderId, waId, batchKey: 'legacy-clar-orig', messageIds });
+  d1.sqlite.prepare("UPDATE orders SET status = 'processing', revision = 2 WHERE id = ?").run(orderId);
+
+  const model = t.mock.method(AIGatewayService, 'extract', async (_env, input) => ({
+    intent: 'order',
+    items: [{ rawName: 'blurry item', quantity: 1, productIdentityUnknown: true, sourceMessageIds: input.messages.map(m => m.id) }],
+    issues: []
+  }));
+
+  const first = await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId);
+  assert.equal(first.status, 'clarification_needed');
+  assert.equal(first.orderId, orderId);
+  assert.equal(model.mock.callCount(), 1);
+
+  // Remove terminal marker to simulate markerless legacy state with existing out_clarification_<key>
+  d1.sqlite.prepare('DELETE FROM admin_events WHERE cursor_id = ?').run(`evt_batch_terminal_${key}`);
+
+  const replay = await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId);
+  assert.deepEqual(replay, { success: true, orderId, status: 'clarification_needed' });
+  assert.equal(model.mock.callCount(), 1, 'AI must NOT be re-invoked on legacy clarification replay');
+
+  // Also test markerless out_clarification_<batchKey> replay when existingOrderId is NOT passed
+  // and a newer unrelated clarification_needed draft exists for the same customer: must return the order linked to messageIds!
+  const unrelatedId = 'unrelated-newer-draft';
+  const now = Math.floor(Date.now() / 1000);
+  d1.sqlite.exec(`
+    INSERT INTO orders (id, customer_wa_id, batch_key, status, revision, demo_flag,
+      subtotal_paise, tax_paise, discount_paise, shipping_paise, total_paise, notes, created_at, updated_at)
+    VALUES ('${unrelatedId}', '${waId}', '${key}', 'clarification_needed', 1, 1, 0, 0, 0, 0, 0,
+      'Unrelated newer draft', ${now + 100}, ${now + 100});
+  `);
+  const replayWithoutOrderId = await OrderProcessor.processBatch(d1, env, key, waId, messageIds);
+  assert.deepEqual(replayWithoutOrderId, { success: true, orderId, status: 'clarification_needed' });
+  d1.sqlite.prepare('INSERT INTO order_messages (order_id, message_id, created_at) VALUES (?, ?, ?)').run(unrelatedId, messageIds[0], now);
+  assert.deepEqual(await OrderProcessor.processBatch(d1, env, key, waId, []),
+    { success: true, status: 'clarification_needed' });
 });

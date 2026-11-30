@@ -46,22 +46,14 @@ function createRealD1() {
         return createPreparedStatement(sql, params);
       },
       async first() {
-        try {
-          const stmt = sqlite.prepare(sql);
-          const row = stmt.get(...bound);
-          return row || null;
-        } catch {
-          return null;
-        }
+        const stmt = sqlite.prepare(sql);
+        const row = stmt.get(...bound);
+        return row || null;
       },
       async all() {
-        try {
-          const stmt = sqlite.prepare(sql);
-          const results = stmt.all(...bound);
-          return { results };
-        } catch {
-          return { results: [] };
-        }
+        const stmt = sqlite.prepare(sql);
+        const results = stmt.all(...bound);
+        return { results };
       },
       async run() {
         const stmt = sqlite.prepare(sql);
@@ -504,7 +496,7 @@ test('media_pending: first call below threshold → no ACK; second call above �
   // Should still be exactly 1 ACK (dedupe prevents more)
   const ackCount3 = countOutboxByDedupe(d1, `out_ack_${batchKey}`);
   assert.equal(ackCount3, 1, 'Still exactly 1 ACK after repeated media_pending');
-  assert.equal(result3.ackSent, true, 'ackSent true because existing entry found');
+  assert.equal(result3.ackSent, false, 'ackSent false when processById skips already-sent ACK');
 });
 
 // ---------------------------------------------------------------------------
@@ -721,6 +713,122 @@ test('DEFAULT_ACK_THRESHOLD_MS is 15000', () => {
   assert.equal(DEFAULT_ACK_THRESHOLD_MS, 15000);
 });
 
+test('retry ACK remains linked to its order across targeted and pending dispatch', async () => {
+  for (const finalReply of [false, true]) {
+    const d1 = createRealD1();
+    const waId = '919100000128';
+    const now = Math.floor(Date.now() / 1000);
+    seedCustomer(d1, waId);
+    d1.sqlite.prepare(`INSERT INTO orders (id, customer_wa_id, batch_key, status, created_at, updated_at)
+      VALUES ('original-order', ?, 'original-batch', 'processing', ?, ?)`).run(waId, now, now);
+    const ack = await OutboxService.enqueue(d1, {
+      dedupeKey: 'out_ack_retry_new-batch', customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Processing' },
+      ackGuard: { batchKey: 'new-batch', existingOrderId: 'original-order' }
+    });
+    assert.ok(ack.id);
+    assert.equal(JSON.parse(getAllOutbox(d1)[0].payload_json).orderId, 'original-order');
+    if (finalReply) {
+      await OutboxService.enqueue(d1, {
+        dedupeKey: 'out_review_different-batch', customerWaId: waId,
+        payload: { orderId: 'original-order', to: waId, type: 'text', text: 'Review required' }
+      });
+      await OutboxService.processPending(d1, makeEnv(d1));
+    } else {
+      d1.sqlite.exec(`UPDATE orders SET status = 'clarification_needed',
+        updated_at = (SELECT created_at + 1 FROM outbox WHERE id = '${ack.id}') WHERE id = 'original-order'`);
+      assert.equal((await OutboxService.processById(d1, makeEnv(d1), ack.id)).outcome, 'skipped');
+    }
+    assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE id = ?').get(ack.id).status, 'cancelled');
+    d1.sqlite.close();
+  }
+});
+
+test('revision 3 ACK ignores historical review, while legacy ACKs still recognize completed retries', async () => {
+  const d1 = createRealD1();
+  const waId = '919100000129';
+  const now = Math.floor(Date.now() / 1000);
+  seedCustomer(d1, waId);
+  d1.sqlite.prepare(`INSERT INTO orders (id, customer_wa_id, batch_key, status, revision, created_at, updated_at)
+    VALUES ('original', ?, 'original-batch', 'review_required', 2, ?, ?)`).run(waId, now - 60, now - 30);
+  await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_review_retry_original_rev2', customerWaId: waId,
+    payload: { orderId: 'original', to: waId, type: 'text', text: 'Historical review' }
+  });
+  await OutboxService.enqueue(d1, {
+    dedupeKey: 'retry_old_rev2_menu_0', customerWaId: waId,
+    payload: { orderId: 'original', to: waId, type: 'text', text: 'Historical menu' }
+  });
+  d1.sqlite.prepare('UPDATE outbox SET created_at = ?').run(now + 60);
+  const result = await runWithDelayedAck(
+    { db: d1, env: makeEnv(d1), storage: createMockDOStorage(), existingOrderId: 'original',
+      now: () => 15000, delay: createTestDelay().delayFn },
+    async () => ({ success: false, status: 'media_pending' }), 'retry_original_rev3', waId, true, 0
+  );
+  assert.equal(result.ackSent, true);
+
+  const nextAck = await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_ack_retry_retry_original_rev4', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Legacy ACK' }
+  });
+  await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_clarification_retry_original_rev4', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Current clarification' }
+  });
+  assert.equal((await OutboxService.processById(d1, makeEnv(d1), nextAck.id)).outcome, 'skipped');
+  assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE id = ?').get(nextAck.id).status, 'cancelled');
+
+  for (const batchKey of ['retry_original_rev5', 'retry_original']) {
+    const ack = await OutboxService.enqueue(d1, {
+      dedupeKey: `out_ack_retry_${batchKey}`, customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Legacy ACK' }
+    });
+    d1.sqlite.exec("UPDATE orders SET status = 'cancelled' WHERE id = 'original'");
+    assert.equal((await OutboxService.processById(d1, makeEnv(d1), ack.id)).outcome, 'skipped');
+    assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE id = ?').get(ack.id).status, 'cancelled');
+  }
+  d1.sqlite.close();
+});
+
+test('legacy retry ACK resolves the original batch key to the actual order ID', async () => {
+  const d1 = createRealD1();
+  const waId = '919100000131';
+  const now = Math.floor(Date.now() / 1000);
+  seedCustomer(d1, waId);
+  const foreign = '919100000132';
+  seedCustomer(d1, foreign);
+  d1.sqlite.prepare(`INSERT INTO orders (id, customer_wa_id, batch_key, status, revision, created_at, updated_at)
+    VALUES ('orig', ?, 'foreign-batch', 'placed', 3, ?, ?)`).run(foreign, now, now);
+  d1.sqlite.prepare(`INSERT INTO orders (id, customer_wa_id, batch_key, status, revision, created_at, updated_at)
+    VALUES ('ord_real', ?, 'orig', 'processing', 3, ?, ?)`).run(waId, now, now);
+  const earlier = await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_ack_retry_retry_orig_rev2', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Unfinished retry' },
+    ackGuard: { batchKey: 'retry_orig_rev2' }
+  });
+  assert.equal((await OutboxService.processById(d1, makeEnv(d1), earlier.id)).outcome, 'sent');
+  // A same-customer ID collision must also lose to the original batch key.
+  d1.sqlite.prepare("UPDATE orders SET customer_wa_id = ? WHERE id = 'orig'").run(waId);
+  const colliding = await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_ack_retry_retry_orig_rev1', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Unfinished retry with ID collision' },
+    ackGuard: { batchKey: 'retry_orig_rev1' }
+  });
+  assert.ok(colliding.id);
+  assert.equal((await OutboxService.processById(d1, makeEnv(d1), colliding.id)).outcome, 'sent');
+  const ack = await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_ack_retry_retry_orig_rev3', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Legacy ACK' }
+  });
+  await OutboxService.enqueue(d1, {
+    dedupeKey: 'out_placed_ord_real_rev3', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Current receipt' }
+  });
+  assert.equal((await OutboxService.processById(d1, makeEnv(d1), ack.id)).outcome, 'skipped');
+  assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE id = ?').get(ack.id).status, 'cancelled');
+  d1.sqlite.close();
+});
+
 test('Terminal reply cancels a failed ACK attempt before any final flush or cron retry', async () => {
   const d1 = createRealD1();
   const storage = createMockDOStorage();
@@ -739,7 +847,8 @@ test('Terminal reply cancels a failed ACK attempt before any final flush or cron
   assert.equal(getAllOutbox(d1)[0].status, 'failed');
   clock = 16000;
   finish({ success: true, status: 'placed' });
-  await running;
+  const failedAckResult = await running;
+  assert.equal(failedAckResult.ackSent, false, 'ackSent must be false when ACK dispatch fails');
   assert.equal(getAllOutbox(d1)[0].status, 'cancelled');
   assert.equal(getAllOutbox(d1)[0].updated_at, 16);
   assert.equal(d1.sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE status IN ('pending', 'failed')").get().n, 0);
@@ -795,6 +904,63 @@ test('Committed final outbox suppresses ACK while processor is still unresolved'
   assert.equal(getAllOutbox(d1).length, 1);
   finish({ success: true, status: 'enquiry_handled' });
   assert.equal((await running).ackSent, false);
+});
+
+test('An exact menu reply suppresses ACK before enqueue; a lookalike key does not', async () => {
+  for (const exact of [true, false]) {
+    const d1 = createRealD1();
+    const storage = createMockDOStorage();
+    const env = makeEnv(d1);
+    const waId = '919100000125';
+    const batchKey = 'batch_menu_committed';
+    seedCustomer(d1, waId);
+    seedJob(d1, batchKey, waId);
+    await OutboxService.enqueue(d1, {
+      dedupeKey: exact ? `${batchKey}_menu_0` : `${batchKey}XmenuX0`,
+      customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Final ready' }
+    });
+    let finish;
+    const running = runWithDelayedAck(
+      { db: d1, env, storage, now: () => 15000, delay: createTestDelay().delayFn },
+      () => new Promise(resolve => { finish = resolve; }), batchKey, waId, false, 0
+    );
+    await new Promise(resolve => setImmediate(resolve));
+    const ack = d1.sqlite.prepare('SELECT status FROM outbox WHERE dedupe_key = ?').get(`out_ack_${batchKey}`);
+    finish({ success: true, status: 'menu_handled' });
+    assert.equal((await running).ackSent, !exact);
+    assert.equal(ack?.status, exact ? undefined : 'sent');
+  }
+});
+
+test('A menu committed after ACK enqueue cancels the pending ACK before dispatch', async t => {
+  const d1 = createRealD1();
+  const storage = createMockDOStorage();
+  const env = makeEnv(d1);
+  const waId = '919100000126';
+  const batchKey = 'batch_menu_after_enqueue';
+  seedCustomer(d1, waId);
+  seedJob(d1, batchKey, waId);
+  const enqueue = OutboxService.enqueue.bind(OutboxService);
+  t.mock.method(OutboxService, 'enqueue', async (db, entry) => {
+    const result = await enqueue(db, entry);
+    await enqueue(db, {
+      dedupeKey: `${batchKey}_menu_0`, customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Final ready' }
+    });
+    return result;
+  });
+  const dispatch = t.mock.method(OutboxService, 'processById', async () => ({ outcome: 'sent' }));
+  let finish;
+  const running = runWithDelayedAck(
+    { db: d1, env, storage, now: () => 15000, delay: createTestDelay().delayFn },
+    () => new Promise(resolve => { finish = resolve; }), batchKey, waId, false, 0
+  );
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE dedupe_key = ?').get(`out_ack_${batchKey}`).status, 'cancelled');
+  finish({ success: true, status: 'menu_handled' });
+  assert.equal((await running).ackSent, false);
+  assert.equal(dispatch.mock.callCount(), 0);
 });
 
 test('At deadline: immediate terminal result suppresses ACK; immediate media_pending sends once', async () => {
@@ -885,7 +1051,179 @@ test('ACK_DELAY_THRESHOLD_MS env override changes timer duration', async () => {
   );
 
   // remaining = 5000 - 1000 = ~4000
-  assert.ok(controller.requestedMs <= 4100, `Timer should be ~4000ms, got ${controller.requestedMs}`);
+  assert.equal(controller.requestedMs <= 4100, true, `Timer should be ~4000ms, got ${controller.requestedMs}`);
   assert.ok(controller.requestedMs >= 3800, `Timer should be ~4000ms, got ${controller.requestedMs}`);
   assert.equal(result.ackSent, false);
+});
+
+test('Delayed-ACK race: terminal menu commits after ACK precheck & concurrent processPending runs -> ACK NOT dispatched', async () => {
+  const d1 = createRealD1();
+  const storage = createMockDOStorage();
+  const env = makeEnv(d1);
+  const waId = '919100000127';
+  const batchKey = 'batch_ack_flush_race';
+
+  seedCustomer(d1, waId);
+  seedJob(d1, batchKey, waId);
+
+  const origEnqueue = OutboxService.enqueue.bind(OutboxService);
+
+  // Case A: terminal menu commits after precheck, right before enqueue runs -> atomic SQL ackGuard suppresses ACK insert
+  let finishA;
+  const { delayFn: delayFnA, controller: controllerA } = createTestDelay();
+  const enqueueBeforeRace = OutboxService.enqueue;
+  let reachedAckEnqueue = false;
+  OutboxService.enqueue = async (db, entry) => {
+    if (entry.dedupeKey === `out_ack_${batchKey}`) {
+      reachedAckEnqueue = true;
+      await origEnqueue(d1, {
+        dedupeKey: `${batchKey}_menu_0`, customerWaId: waId,
+        payload: { to: waId, type: 'text', text: 'Final menu' }
+      });
+    }
+    return origEnqueue(db, entry);
+  };
+  const runningA = runWithDelayedAck(
+    { db: d1, env, storage, now: () => 5000, delay: delayFnA },
+    () => new Promise(resolve => { finishA = resolve; }),
+    batchKey,
+    waId,
+    false,
+    0
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  controllerA.fire();
+  await new Promise(resolve => setImmediate(resolve));
+  finishA({ success: true, status: 'menu_handled' });
+  try {
+    assert.equal((await runningA).ackSent, false);
+    assert.equal(reachedAckEnqueue, true, 'ACK must pass the precheck before the menu commits');
+  } finally {
+    OutboxService.enqueue = enqueueBeforeRace;
+  }
+  assert.equal(d1.sqlite.prepare('SELECT COUNT(*) AS n FROM outbox WHERE dedupe_key = ?').get(`out_ack_${batchKey}`).n, 0,
+    'atomic ackGuard must suppress inserting ACK row when final reply exists');
+
+  // Case B: pre-existing pending ACK row racing against concurrent OutboxService.processPending() after terminal menu commits
+  const batchKeyB = 'batch_ack_flush_race_b';
+  seedJob(d1, batchKeyB, waId);
+  await origEnqueue(d1, {
+    dedupeKey: `out_ack_${batchKeyB}`,
+    customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Your messages are being processed.' }
+  });
+  await origEnqueue(d1, {
+    dedupeKey: `${batchKeyB}_menu_0`,
+    customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Final menu B' }
+  });
+
+  const pendingRes = await OutboxService.processPending(d1, env, 10);
+  const ackRow = d1.sqlite.prepare('SELECT status, error_message FROM outbox WHERE dedupe_key = ?').get(`out_ack_${batchKeyB}`);
+  assert.equal(ackRow.status, 'cancelled');
+  assert.equal(ackRow.error_message, 'ACK_SUPPRESSED_FINAL_READY');
+  assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE dedupe_key = ?').get(`${batchKeyB}_menu_0`).status, 'sent');
+  assert.ok(pendingRes.sent >= 1);
+
+  // Case C: genuine interleaving — final menu commits & dispatches DURING ACK's customer lookup (right before ACK's fetch)
+  const batchKeyC = 'batch_ack_lookup_interleave';
+  const liveEnv = {
+    DB: d1,
+    MOCK_OUTBOUND: 'false',
+    YCLOUD_API_KEY: 'yc-test',
+    YCLOUD_WHATSAPP_FROM: '+919100000000',
+    AUTH_SECRET: 'test_hmac_secret_32_characters_long',
+    PUBLIC_APP_URL: 'https://example.workers.dev'
+  };
+  seedJob(d1, batchKeyC, waId);
+  const ackEnq = await origEnqueue(d1, {
+    dedupeKey: `out_ack_${batchKeyC}`,
+    customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'Your messages are being processed.' }
+  });
+
+  const dispatchedExternalIds = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    dispatchedExternalIds.push(body.externalId);
+    return Response.json({ whatsappMessage: { id: `yc_${body.externalId}` } });
+  };
+
+  // Wrap db.prepare to commit and dispatch the final menu DURING the ACK's SELECT * FROM customers lookup
+  const origPrepare = d1.prepare.bind(d1);
+  let interleaved = false;
+  const wrappedDb = {
+    prepare(sql) {
+      const stmt = origPrepare(sql);
+      if (!interleaved && sql.includes('SELECT * FROM customers WHERE wa_id')) {
+        return {
+          bind(...params) {
+            const bound = stmt.bind(...params);
+            return {
+              ...bound,
+              async first() {
+                if (!interleaved) {
+                  interleaved = true;
+                  const menuEnq = await origEnqueue(d1, {
+                    dedupeKey: `${batchKeyC}_menu_0`,
+                    customerWaId: waId,
+                    payload: { to: waId, type: 'text', text: 'Final menu C' }
+                  });
+                  await OutboxService.processById(d1, liveEnv, menuEnq.id);
+                }
+                return bound.first();
+              }
+            };
+          }
+        };
+      }
+      return stmt;
+    },
+    batch: d1.batch.bind(d1)
+  };
+
+  try {
+    const ackOutcome = await OutboxService.processById(wrappedDb, liveEnv, ackEnq.id);
+    assert.equal(ackOutcome.outcome, 'skipped');
+    assert.equal(ackOutcome.reason, 'already_cancelled');
+    assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE id = ?').get(ackEnq.id).status, 'cancelled');
+    assert.equal(dispatchedExternalIds.includes(ackEnq.id), false, 'stale ACK must NEVER reach fetch');
+    assert.equal(dispatchedExternalIds.length, 1, 'only final menu C should be dispatched');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('ackSent is false when OutboxService.processById returns outcome "failed" or "skipped"', async t => {
+  for (const mockedOutcome of [
+    { outcome: 'failed' },
+    { outcome: 'skipped', reason: 'already_failed' },
+    { outcome: 'skipped', reason: 'lease_conflict' }
+  ]) {
+    const d1 = createRealD1();
+    const storage = createMockDOStorage();
+    const env = makeEnv(d1);
+    const waId = '919100000199';
+    const batchKey = `batch_ack_${mockedOutcome.outcome}_${mockedOutcome.reason ?? 'none'}`;
+    seedCustomer(d1, waId);
+    seedJob(d1, batchKey, waId);
+    const processSpy = t.mock.method(OutboxService, 'processById', async () => mockedOutcome);
+    let finish;
+    const running = runWithDelayedAck(
+      { db: d1, env, storage, now: () => 15000, delay: createTestDelay().delayFn },
+      () => new Promise(resolve => { finish = resolve; }),
+      batchKey,
+      waId,
+      false,
+      0
+    );
+    await new Promise(resolve => setImmediate(resolve));
+    finish({ success: false, status: 'media_pending', error: 'waiting' });
+    const res = await running;
+    assert.equal(res.ackSent, false, `ackSent must be false for ${JSON.stringify(mockedOutcome)}`);
+    assert.equal(processSpy.mock.callCount(), 1, 'processById must not be retried redundantly in the same run');
+    processSpy.mock.restore();
+  }
 });
