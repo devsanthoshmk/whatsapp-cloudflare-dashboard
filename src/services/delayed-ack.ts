@@ -5,18 +5,20 @@
  * If the processor finishes before the deadline → no ACK is sent.
  * If the deadline fires while processing → enqueue exactly one neutral ACK,
  * dispatch it immediately via processById, then let processing continue.
- * After processing completes, any in-flight ACK send is awaited before
- * the final outbox flush, and no further ACK is enqueued.
+ * Once processing completes, only an already-started send can delay the
+ * final reply, and that wait is bounded.
  *
  * The threshold is measured from the first incoming receipt time
- * (which already includes the ~8s debounce window).
+ * (including the debounce window).
  */
 
 import { OutboxService } from './outbox.ts';
 import type { Env } from '../types.ts';
+import type { BatchOutcome } from './order-processor.ts';
 
 /** Default threshold in ms. Override via ACK_DELAY_THRESHOLD_MS env var. */
 export const DEFAULT_ACK_THRESHOLD_MS = 15000;
+const MAX_ACK_WAIT_MS = 250;
 
 export interface DelayedAckDeps {
   db: D1Database;
@@ -37,7 +39,7 @@ export interface DelayedAckDeps {
 
 export interface DelayedAckResult {
   /** The result from processBatch */
-  processorResult: { success: boolean; orderId?: string; status: string; error?: string };
+  processorResult: BatchOutcome;
   /** Whether a delayed ACK was actually dispatched */
   ackSent: boolean;
 }
@@ -54,7 +56,7 @@ export interface DelayedAckResult {
  */
 export async function runWithDelayedAck(
   deps: DelayedAckDeps,
-  processor: () => Promise<{ success: boolean; orderId?: string; status: string; error?: string }>,
+  processor: () => Promise<BatchOutcome>,
   batchKey: string,
   customerWaId: string,
   isRetry: boolean,
@@ -63,8 +65,6 @@ export async function runWithDelayedAck(
   const nowFn = deps.now ?? (() => Date.now());
   const delayFn = deps.delay ?? defaultDelay;
   const thresholdMs = getThreshold(deps.env);
-
-  // How long from now until the deadline fires
 
   // Dedupe key for the neutral ACK – matches existing outbox dedupe pattern
   const ackDedupeKey = isRetry ? `out_ack_retry_${batchKey}` : `out_ack_${batchKey}`;
@@ -81,11 +81,11 @@ export async function runWithDelayedAck(
   });
 
   let ackSent = false;
-  let ackAttempted = false;
+  let ackWork: Promise<void> | undefined;
   let ackSendPromise: Promise<void> | null = null;
   let processorDone = false;
   let pendingMedia = false;
-  let processorResult: { success: boolean; orderId?: string; status: string; error?: string };
+  let processorResult: BatchOutcome;
   const findFinalReply = () => deps.db.prepare(`
     SELECT id FROM outbox WHERE dedupe_key IN (?1, ?2, ?3, ?4, ?5, ?6)
     OR dedupe_key IN (SELECT 'out_placed_' || id || '_rev' || revision FROM orders WHERE batch_key = ?7)
@@ -146,18 +146,16 @@ export async function runWithDelayedAck(
         .bind(ackResult.id).run();
       return;
     }
-    {
-      ackAttempted = true;
-      ackSendPromise = (async () => {
-        try {
-          const { outcome } = await OutboxService.processById(deps.db, deps.env, ackResult.id);
-          ackSent = outcome === 'sent';
-        } catch { /* swallow – best effort */ }
-      })();
-      await ackSendPromise;
-    }
+    ackSendPromise = (async () => {
+      try {
+        const { outcome } = await OutboxService.processById(deps.db, deps.env, ackResult.id);
+        ackSent = outcome === 'sent';
+      } catch { /* best effort */ }
+    })();
+    await ackSendPromise;
   };
-  const ackRace = timer.promise.then(sendAck).catch(() => {
+  const startAck = () => ackWork ??= sendAck().catch(() => {});
+  void timer.promise.then(startAck).catch(() => {
     // Timer was cancelled or error – that's fine, suppress
   });
 
@@ -168,7 +166,6 @@ export async function runWithDelayedAck(
   } catch (err: any) {
     processorDone = true;
     timer.cancel();
-    await ackRace;
     // Clean up deadline marker
     await deps.storage.delete('ack_deadline').catch(() => {});
     throw err;
@@ -177,15 +174,16 @@ export async function runWithDelayedAck(
   processorDone = true;
   timer.cancel();
 
-  // If an ACK dispatch is in-flight, await it before returning
-  // so the caller can safely flush final outbox entries afterward
-  if (ackSendPromise) {
-    await ackSendPromise;
+  // Give a started ACK a short head start without holding up the final reply.
+  const inFlight = pendingMedia && nowFn() >= deadlineAt ? startAck() : ackSendPromise;
+  if (inFlight) {
+    const waitLimit = defaultDelay(MAX_ACK_WAIT_MS);
+    try {
+      await Promise.race([inFlight, waitLimit.promise]);
+    } finally {
+      waitLimit.cancel();
+    }
   }
-
-  // Also await the ackRace promise to ensure no dangling unhandled rejections
-  await ackRace;
-  if (pendingMedia && nowFn() >= deadlineAt && !ackSent && !ackAttempted) await sendAck();
 
   // Clean up persisted deadline
   if (!pendingMedia && processorResult.status !== 'paused') {

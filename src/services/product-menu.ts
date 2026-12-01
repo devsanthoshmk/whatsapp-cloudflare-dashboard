@@ -15,7 +15,8 @@ export const PRODUCT_MENU_DEFINITION: AIToolDefinition = {
         enum: ['full', 'siddha', 'ayurveda', 'custom_request', 'requested_product'],
         description: 'Full menu, one tradition, prompt for a product name, or check a named product.'
       },
-      product_name: { type: 'string', description: 'Product name or SKU; required in requested_product mode.' }
+      product_name: { type: 'string', description: 'Product name or SKU; required in requested_product mode.' },
+      replyText: { type: 'string', description: 'One short customer-facing introduction, without product, price or stock claims.' }
     },
     required: ['mode']
   }
@@ -275,7 +276,9 @@ export function classifyConversationalBatch(
 
   const lastOutbound = recentContext.filter(message => message.direction === 'outbound').at(-1);
   const pnpName = clauses[0];
-  const isProductNamePromptReply = !activeClarification && lastOutbound?.body === PRODUCT_NAME_PROMPT &&
+  const promptedForProduct = lastOutbound?.body === PRODUCT_NAME_PROMPT ||
+    lastOutbound?.body?.endsWith(`\n\n${PRODUCT_NAME_PROMPT}`);
+  const isProductNamePromptReply = !activeClarification && promptedForProduct &&
     messages.length === 1 && clauses.length === 1 && Boolean(pnpName);
 
   const newestFirst = [...clauses].reverse();
@@ -510,11 +513,40 @@ export function productMenuShortcuts(guidance?: string): WhatsAppInteractive {
   return buttons(guidance ? `${guidance}\n\n${body}` : body, navigation.slice(0, 3));
 }
 
-export function conversationalCard(kind: 'greeting' | 'symptom'): WhatsAppInteractive {
+export function conversationalCard(kind: 'greeting' | 'symptom', replyText?: string): WhatsAppInteractive {
   const notice = kind === 'symptom'
     ? 'Please speak with a qualified clinician about your symptoms before choosing a product. We can help you browse our catalog, but we can’t recommend treatment.'
     : 'Hello! Welcome to Vydy. You can browse our catalog or type a product name to check availability.';
-  return buttons(notice, [navigation[3], navigation[0], navigation[2]]);
+  return buttons(replyText || notice, [navigation[3], navigation[0], navigation[2]]);
+}
+
+export function addMenuIntro(messages: WhatsAppInteractive[], intro?: string): WhatsAppInteractive[] {
+  if (!intro || !messages.length) return messages;
+  const [first, ...rest] = messages;
+  const facts = first.body.text;
+  const room = 1024 - facts.length - 2;
+  if (room < 2) return messages;
+  const allowedIntro = limit(intro, room);
+  return allowedIntro ? [{ ...first, body: { text: `${allowedIntro}\n\n${facts}` } }, ...rest] : messages;
+}
+
+export async function catalogPromptContext(db: D1Database, messages: Message[], action?: MenuAction) {
+  const terms = [...new Set((action?.product_name ?? messages.map(message => message.body ?? '').join(' ').slice(0, 800))
+    .toLowerCase().match(/[\p{L}\p{N}-]{4,}/gu) ?? [])].slice(0, 12);
+  const ayurveda = action?.mode === 'ayurveda' || action?.mode === 'full';
+  const siddha = action?.mode === 'siddha' || action?.mode === 'full';
+  if (!terms.length && !ayurveda && !siddha) return [];
+  await ensureDatabaseAndCatalog(db);
+  const { results } = await db.prepare(`
+    SELECT name, classical_name, category, stock_quantity > 0 AS in_stock
+    FROM product_catalog WHERE is_active = 1 AND (
+      (stock_quantity > 0 AND ((?1 = 1 AND sku LIKE 'AYU-CLA-%') OR (?2 = 1 AND sku LIKE 'SID-CLA-%')))
+      OR EXISTS (SELECT 1 FROM json_each(?3) WHERE INSTR(LOWER(name), value) > 0
+        OR INSTR(LOWER(classical_name), value) > 0 OR LOWER(sku) = value)
+    )
+    ORDER BY in_stock DESC, SUBSTR(sku, -3), sku LIMIT 8
+  `).bind(ayurveda ? 1 : 0, siddha ? 1 : 0, JSON.stringify(terms)).all();
+  return results ?? [];
 }
 
 function price(product: ProductCatalogItem): string {

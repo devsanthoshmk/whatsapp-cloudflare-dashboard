@@ -77,6 +77,10 @@ export const ExtractionResultSchema = z.object({
   issues: z.array(z.string()).default([]),
   confidenceSummary: z.string().optional(),
   replySuggestion: z.string().optional(),
+  replyText: z.string().trim().max(600).optional().catch(undefined),
+  replyClosing: z.string().trim().max(240).optional().catch(undefined),
+  symptomDetected: z.boolean().optional(),
+  productQuery: z.string().trim().min(1).max(120).optional().catch(undefined),
   menuAction: MenuActionSchema.optional()
 });
 

@@ -112,7 +112,7 @@ function createMockDb({ catalogRows = [], orders = [] } = {}) {
   return {
     prepare(sql) { return stmt(sql); },
     async batch(stmts) {
-      for (const s of stmts) await s.run();
+      return Promise.all(stmts.map(statement => statement.run()));
     },
     _store: store
   };

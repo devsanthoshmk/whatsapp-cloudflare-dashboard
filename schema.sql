@@ -7,6 +7,16 @@ CREATE TABLE IF NOT EXISTS ai_provider_settings (
   providers_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ai_provider_health (
+  provider_id TEXT NOT NULL,
+  url_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  failure_code TEXT,
+  updated_at INTEGER NOT NULL,
+  open_until INTEGER,
+  PRIMARY KEY (provider_id, url_hash)
+);
+
 -- Customers table with denormalized CSW tracker
 CREATE TABLE IF NOT EXISTS customers (
   id TEXT PRIMARY KEY,
@@ -114,6 +124,9 @@ CREATE TABLE IF NOT EXISTS product_catalog (
 CREATE INDEX IF NOT EXISTS idx_catalog_sku ON product_catalog(sku);
 CREATE INDEX IF NOT EXISTS idx_catalog_name ON product_catalog(name);
 CREATE INDEX IF NOT EXISTS idx_catalog_category ON product_catalog(category);
+CREATE INDEX IF NOT EXISTS idx_catalog_sku_nocase ON product_catalog(sku COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_catalog_name_nocase ON product_catalog(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_catalog_classical_name_nocase ON product_catalog(classical_name COLLATE NOCASE);
 
 -- Billing & Invoices (Legacy compatibility)
 CREATE TABLE IF NOT EXISTS billing_records (
@@ -241,6 +254,17 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_customer ON outbox(customer_wa_id, created_at DESC);
+
+WITH legacy AS (
+  SELECT id, UPPER(REPLACE(COALESCE(error_message, ''), '_', ' ')) AS error
+  FROM outbox WHERE status = 'failed' AND attempts < 3
+)
+UPDATE outbox SET attempts = 3
+WHERE id IN (
+  SELECT id FROM legacy WHERE INSTR(error, 'HTTP 4') > 0
+    AND SUBSTR(error, INSTR(error, 'HTTP 4') + 5, 3) GLOB '4[0-9][0-9]'
+    AND SUBSTR(error, INSTR(error, 'HTTP 4') + 5, 3) NOT IN ('408', '429')
+);
 
 -- Private Bills table (token_hash ONLY at rest)
 CREATE TABLE IF NOT EXISTS private_bills (

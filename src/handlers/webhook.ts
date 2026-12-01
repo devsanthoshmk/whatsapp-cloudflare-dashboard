@@ -8,6 +8,7 @@ export interface ParsedInboundMessage {
   customerWaId: string;
   customerName: string | null;
   messageType: string;
+  interactiveReply?: boolean;
   textBody: string | null;
   media: {
     /**
@@ -414,6 +415,7 @@ export function parseWebhookAllEvents(payload: any): {
           customerName: name,
           messageType: type,
           textBody,
+          ...(type === 'interactive' && interactiveReply(msg) ? { interactiveReply: true } : {}),
           media,
           timestamp: sendTime,
           isAdReferral: isAd,
@@ -486,6 +488,7 @@ export function parseWebhookAllEvents(payload: any): {
                     customerName,
                     messageType: type,
                     textBody,
+                    ...(type === 'interactive' && interactiveReply(msg) ? { interactiveReply: true } : {}),
                     media,
                     timestamp,
                     isAdReferral: isAd,
@@ -864,7 +867,8 @@ export async function handleWebhookPost(c: Context<{ Bindings: Env }>) {
           body: JSON.stringify({
             messageId: msg.wamid,
             timestamp: msg.timestamp,
-            customerWaId: msg.customerWaId
+            customerWaId: msg.customerWaId,
+            interactiveReply: msg.interactiveReply
           })
         });
       } catch (doErr: any) {
@@ -876,6 +880,9 @@ export async function handleWebhookPost(c: Context<{ Bindings: Env }>) {
     if (msg.media && (msg.media.url || msg.media.mediaId)) {
       const capturedMsg = msg; // capture for async closure
       pendingMediaDownloads.push(async () => {
+        const recordFailure = (reason: string) => db.prepare(`
+          UPDATE messages SET body = ?1 WHERE id = ?2 AND media_r2_key IS NULL
+        `).bind(`${capturedMsg.textBody ? capturedMsg.textBody + '\n' : ''}[MEDIA_FAILURE: ${reason}]`, capturedMsg.wamid).run();
         try {
           const { r2Key, mediaUrl, mediaSize, mediaError } = await downloadAndStoreMedia(
             capturedMsg, bucket, db, c.env, now
@@ -895,19 +902,24 @@ export async function handleWebhookPost(c: Context<{ Bindings: Env }>) {
               capturedMsg.wamid
             ).run();
           } else if (mediaError) {
-            // Write failure sentinel into body so processor can detect missing media
-            // and explicitly fail rather than silently placing a caption-only order
-            await db.prepare(`
-              UPDATE messages
-              SET body = ?1
-              WHERE id = ?2 AND media_r2_key IS NULL
-            `).bind(
-              `${capturedMsg.textBody ? capturedMsg.textBody + '\n' : ''}[${mediaError}]`,
-              capturedMsg.wamid
-            ).run();
+            await recordFailure(mediaError);
           }
         } catch (err: any) {
           console.error(`[Webhook] Async media download failed for ${capturedMsg.wamid}:`, err?.message);
+          await recordFailure('Attachment download or storage failed').catch(() => {});
+        } finally {
+          const namespace = c.env.CUSTOMER_ORDERS_DO;
+          if (namespace) {
+            try {
+              await namespace.get(namespace.idFromName(capturedMsg.customerWaId)).fetch('http://do/media-ready', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ messageId: capturedMsg.wamid })
+              });
+            } catch {
+              // The customer's alarm will poll again if this notification fails.
+            }
+          }
         }
       });
     }

@@ -49,6 +49,28 @@ export interface OutboxRecord {
 
 /** Outbox entries stuck in 'sending' longer than this are presumed lost and marked uncertain. */
 const STALE_SENDING_THRESHOLD_SECONDS = 90;
+const MAX_ATTEMPTS = 3;
+
+function permanent4xx(column: string) {
+  const error = `UPPER(REPLACE(COALESCE(${column}, ''), '_', ' '))`;
+  const code = `SUBSTR(${error}, INSTR(${error}, 'HTTP 4') + 5, 3)`;
+  return `(INSTR(${error}, 'HTTP 4') > 0 AND ${code} GLOB '4[0-9][0-9]' AND ${code} NOT IN ('408', '429'))`;
+}
+
+function eligible(alias: string) {
+  return `(${alias}.attempts < ${MAX_ATTEMPTS}
+    AND (${alias}.status = 'pending' OR (${alias}.status = 'failed' AND NOT ${permanent4xx(`${alias}.error_message`)})))`;
+}
+
+function retryDelaySeconds(header: string | null, failedAt: number, previousAttempts: number): number {
+  const value = header?.trim();
+  if (!value) return 30 * 2 ** previousAttempts;
+  const seconds = /^\d+$/.test(value) ? Number(value)
+    : /^[A-Za-z]{3}/.test(value) ? Math.ceil(Date.parse(value) / 1000 - failedAt) : NaN;
+  return Number.isNaN(seconds) ? 30 * 2 ** previousAttempts : Math.max(5, Math.min(300, seconds));
+}
+
+type DispatchResult = { outcome: 'sent' | 'uncertain' | 'failed' | 'skipped'; reason?: string; nextAttemptAt?: number };
 
 function batchKeyFromAckDedupeKey(dedupeKey: string): string | null {
   if (dedupeKey.startsWith('out_ack_retry_')) return dedupeKey.slice('out_ack_retry_'.length) || null;
@@ -151,7 +173,7 @@ async function dispatchRecord(
   env: Env,
   record: OutboxRecord,
   now: number
-): Promise<'sent' | 'uncertain' | 'failed' | 'skipped'> {
+): Promise<'sent' | 'uncertain' | 'failed' | 'skipped' | number> {
   const ackBatchKey = batchKeyFromAckDedupeKey(record.dedupe_key);
   if (ackBatchKey && await hasFinalReplyForAckBatch(db, ackBatchKey, record)) {
     await db.prepare(`
@@ -170,7 +192,7 @@ async function dispatchRecord(
   if (customer && now >= customer.csw_expires_at) {
     await db.prepare(`
       UPDATE outbox
-      SET status = 'failed', error_message = 'CSW_EXPIRED: 24h customer window closed', updated_at = ?1
+      SET status = 'failed', attempts = ${MAX_ATTEMPTS}, error_message = 'CSW_EXPIRED: 24h customer window closed', updated_at = ?1
       WHERE id = ?2
     `).bind(now, record.id).run();
     return 'failed';
@@ -192,7 +214,7 @@ async function dispatchRecord(
   } catch {
     await db.prepare(`
       UPDATE outbox
-      SET status = 'failed', error_message = 'INVALID_PAYLOAD_JSON', updated_at = ?1
+      SET status = 'failed', attempts = ${MAX_ATTEMPTS}, error_message = 'INVALID_PAYLOAD_JSON', updated_at = ?1
       WHERE id = ?2
     `).bind(now, record.id).run();
     return 'failed';
@@ -243,7 +265,7 @@ async function dispatchRecord(
   if (!env.YCLOUD_WHATSAPP_FROM) {
     await db.prepare(`
       UPDATE outbox
-      SET status = 'failed',
+      SET status = 'failed', attempts = ${MAX_ATTEMPTS},
           error_message = 'NOT_SENT: YCLOUD_WHATSAPP_FROM not configured; configure E164 sender number',
           updated_at = ?1
       WHERE id = ?2
@@ -275,23 +297,19 @@ async function dispatchRecord(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 12000);
 
-  let providerRes: Response;
   try {
-    try {
-      providerRes = await fetch('https://api.ycloud.com/v2/whatsapp/messages/sendDirectly', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': env.YCLOUD_API_KEY || ''
-        },
-        body: JSON.stringify(ycloudPayload),
-        signal: controller.signal
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
+    const providerRes = await fetch('https://api.ycloud.com/v2/whatsapp/messages/sendDirectly', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': env.YCLOUD_API_KEY || ''
+      },
+      body: JSON.stringify(ycloudPayload),
+      signal: controller.signal
+    });
 
     const data: any = await providerRes.json().catch(() => ({}));
+    clearTimeout(timeoutId);
 
     if (providerRes.ok) {
       const providerId = data.whatsappMessage?.id || data.id || `ycloud_${record.id}`;
@@ -320,6 +338,15 @@ async function dispatchRecord(
       ]);
 
       return 'sent';
+    } else if ([408, 429, 503].includes(providerRes.status)) {
+      const failedAt = Math.floor(Date.now() / 1000);
+      const nextAttemptAt = failedAt + retryDelaySeconds(providerRes.headers.get('Retry-After'), failedAt, record.attempts);
+      await db.prepare(`
+        UPDATE outbox
+        SET status = 'failed', error_message = ?1, updated_at = ?2, next_attempt_at = ?3
+        WHERE id = ?4
+      `).bind(`HTTP_${providerRes.status}: ${JSON.stringify(data)}`, failedAt, nextAttemptAt, record.id).run();
+      return record.attempts + 1 < MAX_ATTEMPTS ? nextAttemptAt : 'failed';
     } else if (providerRes.status >= 500) {
       // Server-side error: message may or may not have been queued — uncertain
       await db.prepare(`
@@ -329,10 +356,10 @@ async function dispatchRecord(
       `).bind(`HTTP_${providerRes.status}: ${JSON.stringify(data)}`, now, record.id).run();
       return 'uncertain';
     } else {
-      // 4xx: definitive client error, do not retry
+      // Other client errors are terminal.
       await db.prepare(`
         UPDATE outbox
-        SET status = 'failed', error_message = ?1, updated_at = ?2
+        SET status = 'failed', attempts = ${MAX_ATTEMPTS}, error_message = ?1, updated_at = ?2
         WHERE id = ?3
       `).bind(`HTTP_${providerRes.status}: ${JSON.stringify(data)}`, now, record.id).run();
       return 'failed';
@@ -348,7 +375,7 @@ async function dispatchRecord(
       WHERE id = ?3
     `).bind(errMsg, now, record.id).run();
     return 'uncertain';
-  }
+  } finally { clearTimeout(timeoutId); }
 }
 
 export class OutboxService {
@@ -459,20 +486,35 @@ export class OutboxService {
   static async processById(
     db: D1Database,
     env: Env,
-    id: string
-  ): Promise<{ outcome: 'sent' | 'uncertain' | 'failed' | 'skipped'; reason?: string }> {
+    id: string,
+    customerWaId?: string
+  ): Promise<DispatchResult> {
     const now = Math.floor(Date.now() / 1000);
 
     const record = await db.prepare(
       'SELECT * FROM outbox WHERE id = ?1'
     ).bind(id).first<OutboxRecord>();
 
-    if (!record) {
+    if (!record || (customerWaId !== undefined && record.customer_wa_id !== customerWaId)) {
       return { outcome: 'skipped', reason: 'not_found' };
     }
+    return this.processRecord(db, env, record, now);
+  }
 
+  private static async processRecord(
+    db: D1Database, env: Env, record: OutboxRecord, now: number
+  ): ReturnType<typeof OutboxService.processById> {
+    const { id } = record;
     if (!['pending', 'failed'].includes(record.status)) {
       return { outcome: 'skipped', reason: `already_${record.status}` };
+    }
+    const legacyCode = Number(record.error_message?.match(/\bHTTP[ _](4\d\d)\b/i)?.[1]);
+    if (record.attempts >= MAX_ATTEMPTS ||
+        (record.status === 'failed' && legacyCode >= 400 && legacyCode < 500 && ![408, 429].includes(legacyCode))) {
+      return { outcome: 'skipped', reason: 'terminal' };
+    }
+    if (record.next_attempt_at > now) {
+      return { outcome: 'skipped', reason: 'not_due', nextAttemptAt: record.next_attempt_at };
     }
 
     const ackBatchKey = batchKeyFromAckDedupeKey(record.dedupe_key);
@@ -489,8 +531,17 @@ export class OutboxService {
     const leaseRes = await db.prepare(`
       UPDATE outbox
       SET status = 'sending', attempts = attempts + 1, updated_at = ?1
-      WHERE id = ?2 AND status IN ('pending', 'failed')
-    `).bind(now, id).run();
+      WHERE id = ?2 AND ${eligible('outbox')}
+        AND attempts = ?3 AND next_attempt_at <= ?1
+        -- Neutral ACKs have their own stale-reply guard; they cannot block final replies.
+        AND (outbox.dedupe_key GLOB 'out_ack_*' OR NOT EXISTS (
+          SELECT 1 FROM outbox AS earlier
+          WHERE earlier.customer_wa_id = outbox.customer_wa_id
+            AND (earlier.created_at, earlier.rowid) < (outbox.created_at, outbox.rowid)
+            AND earlier.dedupe_key NOT GLOB 'out_ack_*'
+            AND (earlier.status = 'sending' OR ${eligible('earlier')})
+        ))
+    `).bind(now, id, record.attempts).run();
 
     if (!leaseRes.meta || leaseRes.meta.changes === 0) {
       return { outcome: 'skipped', reason: 'lease_conflict' };
@@ -500,7 +551,33 @@ export class OutboxService {
     if (outcome === 'skipped') {
       return { outcome: 'skipped', reason: 'already_cancelled' };
     }
+    if (typeof outcome === 'number') return { outcome: 'failed', reason: 'retryable', nextAttemptAt: outcome };
     return { outcome };
+  }
+
+  static async processCustomerIds(db: D1Database, env: Env, customerWaId: string, ids: string[]): Promise<number | undefined> {
+    for (const id of ids) {
+      const { reason, nextAttemptAt } = await this.processById(db, env, id, customerWaId);
+      if (nextAttemptAt !== undefined) return nextAttemptAt;
+      if (reason === 'already_sending' || reason === 'lease_conflict') {
+        const head = await db.prepare(`
+          SELECT next_attempt_at FROM outbox WHERE customer_wa_id = ?1 AND ${eligible('outbox')}
+            AND dedupe_key NOT GLOB 'out_ack_*' ORDER BY created_at, rowid LIMIT 1
+        `).bind(customerWaId).first<{ next_attempt_at: number }>();
+        if (head && head.next_attempt_at > Math.floor(Date.now() / 1000)) return head.next_attempt_at;
+        return;
+      }
+    }
+  }
+
+  static async flushCustomer(db: D1Database, env: Env, customerWaId: string): Promise<number | undefined> {
+    const limit = 20;
+    const { results } = await db.prepare(`
+      SELECT id FROM outbox WHERE customer_wa_id = ?1 AND ${eligible('outbox')}
+        AND dedupe_key NOT GLOB 'out_ack_*' ORDER BY created_at, rowid LIMIT ?2
+    `).bind(customerWaId, limit).all<{ id: string }>();
+    const next = await this.processCustomerIds(db, env, customerWaId, results.map(row => row.id));
+    return next ?? (results.length === limit ? Math.floor(Date.now() / 1000) + 1 : undefined);
   }
 
   /**
@@ -529,7 +606,14 @@ export class OutboxService {
 
     const { results } = await db.prepare(`
       SELECT * FROM outbox
-      WHERE (status = 'pending' OR (status = 'failed' AND attempts < 3 AND next_attempt_at <= ?1))
+      WHERE ${eligible('outbox')} AND next_attempt_at <= ?1
+        AND (outbox.dedupe_key GLOB 'out_ack_*' OR NOT EXISTS (
+          SELECT 1 FROM outbox AS earlier
+          WHERE earlier.customer_wa_id = outbox.customer_wa_id
+            AND (earlier.created_at, earlier.rowid) < (outbox.created_at, outbox.rowid)
+            AND earlier.dedupe_key NOT GLOB 'out_ack_*'
+            AND (earlier.status = 'sending' OR (${eligible('earlier')} AND earlier.next_attempt_at > ?1))
+        ))
       ORDER BY created_at ASC, rowid ASC
       LIMIT ?2
     `).bind(now, limit).all<OutboxRecord>();
@@ -543,28 +627,7 @@ export class OutboxService {
     let failed = 0;
 
     for (const record of results) {
-      const ackBatchKey = batchKeyFromAckDedupeKey(record.dedupe_key);
-      if (ackBatchKey && await hasFinalReplyForAckBatch(db, ackBatchKey, record)) {
-        await db.prepare(`
-          UPDATE outbox
-          SET status = 'cancelled', error_message = 'ACK_SUPPRESSED_FINAL_READY', updated_at = ?1
-          WHERE id = ?2 AND status IN ('pending', 'failed')
-        `).bind(now, record.id).run();
-        continue;
-      }
-
-      // Acquire lease
-      const leaseRes = await db.prepare(`
-        UPDATE outbox
-        SET status = 'sending', attempts = attempts + 1, updated_at = ?1
-        WHERE id = ?2 AND status IN ('pending', 'failed')
-      `).bind(now, record.id).run();
-
-      if (!leaseRes.meta || leaseRes.meta.changes === 0) {
-        continue; // Another concurrent worker beat us to it
-      }
-
-      const outcome = await dispatchRecord(db, env, record, now);
+      const { outcome } = await this.processRecord(db, env, record, Math.floor(Date.now() / 1000));
       if (outcome === 'sent') sent++;
       else if (outcome === 'uncertain') uncertain++;
       else if (outcome === 'failed') failed++;

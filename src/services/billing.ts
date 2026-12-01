@@ -270,15 +270,20 @@ export class BillingEngine {
     customerWaId: string,
     calc: CalculatedInvoiceResult,
     customerName?: string | null,
-    billUrl?: string | null
+    billUrl?: string | null,
+    status: 'draft' | 'placed' = 'draft',
+    intro?: string,
+    closing?: string
   ): string {
+    const placed = status === 'placed';
     const lines: string[] = [];
-    lines.push(`🌿 *VYDY AYUSH STORE — DEMO ORDER CONFIRMED*`);
+    if (intro) lines.push(intro, '');
+    lines.push(placed ? '🌿 *VYDY AYUSH STORE — DEMO ORDER CONFIRMED*' : '🌿 *VYDY AYUSH STORE — DEMO INVOICE DRAFT*');
     lines.push(`⚠️ _DEMO ORDER — NOT A TAX INVOICE — NO PAYMENT REQUIRED_`);
     lines.push(`────────────────────────────`);
     lines.push(`*Order #:* ${invoiceNumber}`);
     lines.push(`*Customer:* ${customerName || customerWaId}`);
-    lines.push(`*Status:* Placed (Demo — No payment required)`);
+    lines.push(placed ? '*Status:* Placed (Demo — No payment required)' : '*Status:* Draft (No order placed)');
     lines.push(`────────────────────────────`);
     lines.push(`*ORDER ITEMS*`);
 
@@ -322,8 +327,8 @@ export class BillingEngine {
       lines.push(``);
     }
 
-    lines.push(`_Thank you for choosing Vydy for your wellness demo!_`);
-    lines.push(`_This order is processed for demonstration purposes. No payment required._`);
+    if (closing && placed) lines.push(closing);
+    else if (!intro && placed) lines.push('_Thank you for choosing Vydy._');
 
     return lines.join('\n');
   }

@@ -198,6 +198,41 @@ function getAllOutbox(d1) {
   return stmt.all();
 }
 
+test('a slow in-flight ACK can delay the final reply by at most 250 ms', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const customerWaId = '919876543299';
+  seedCustomer(d1, customerWaId);
+  const { delayFn, controller } = createTestDelay();
+  const now = Date.now();
+  const storage = createMockDOStorage();
+  let finishProcessor;
+  let processorStarted;
+  const started = new Promise(resolve => { processorStarted = resolve; });
+  let sendStarted;
+  const sending = new Promise(resolve => { sendStarted = resolve; });
+  let finishSend;
+  t.mock.method(OutboxService, 'processById', () => {
+    sendStarted();
+    return new Promise(resolve => { finishSend = resolve; });
+  });
+  const work = runWithDelayedAck({ db: d1, env: makeEnv(d1), storage, now: () => now, delay: delayFn },
+    () => new Promise(resolve => { finishProcessor = resolve; processorStarted(); }),
+    'bounded_ack', customerWaId, false, now);
+  await started;
+  controller.fire();
+  await sending;
+  finishProcessor({ success: true, status: 'placed' });
+  await Promise.resolve();
+  t.mock.timers.tick(249);
+  assert.ok(await storage.get('ack_deadline'));
+  t.mock.timers.tick(1);
+  assert.equal((await work).processorResult.status, 'placed');
+  assert.equal(await storage.get('ack_deadline'), null);
+  finishSend({ outcome: 'sent' });
+});
+
 // ---------------------------------------------------------------------------
 // Test 1: Quick processing → 0 ACK, 1 final
 // ---------------------------------------------------------------------------

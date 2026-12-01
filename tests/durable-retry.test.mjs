@@ -287,7 +287,8 @@ test('Empty admin retry commits review once and the DO resumes cleanup without r
   assert.equal(queued.status, 202);
   const process = () => OrderProcessor.processBatch(d1, env, batchKey, waId, messageIds, orderId);
   const outcome = { success: true, orderId, status: 'review_required' };
-  assert.deepEqual(await process(), outcome);
+  const first = await process();
+  assert.deepEqual(first, { ...outcome, outboxIds: [d1.sqlite.prepare('SELECT id FROM outbox').get().id] });
   assert.ok((await storage.get('retry_queue'))[batchKey]);
   const event = d1.sqlite.prepare('SELECT event_type, details_json FROM admin_events WHERE cursor_id = ?').get(`evt_batch_terminal_${batchKey}`);
   assert.equal(event.event_type, 'order.review_required');
@@ -321,7 +322,7 @@ test('Admin retry enquiry atomically cancels the order and writes only interacti
   });
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.deepEqual(await OrderProcessor.processBatch(d1, env, key, waId, messageIds, orderId),
-      { success: true, orderId, status: 'enquiry_handled' });
+      { success: true, orderId, status: 'enquiry_handled', outboxIds: [d1.sqlite.prepare('SELECT id FROM outbox').get().id] });
   }
   assert.equal(model.mock.callCount(), 1);
   assert.equal(d1.sqlite.prepare('SELECT status FROM orders WHERE id = ?').get(orderId).status, 'cancelled');

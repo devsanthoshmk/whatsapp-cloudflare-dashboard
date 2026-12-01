@@ -10,6 +10,7 @@ import { ensureDatabaseAndCatalog } from '../src/services/catalog-seed.ts';
 import { OrderProcessor } from '../src/services/order-processor.ts';
 import { OutboxService } from '../src/services/outbox.ts';
 import { classifyConversationalBatch, inferMenuActionFromMessages, normalizeOrderText, orderQuantitiesInReply, PRODUCT_NAME_PROMPT, splitOrderNegationClauses } from '../src/services/product-menu.ts';
+import { hasReliefCue, safeReplyText } from '../src/services/customer-reply.ts';
 import { parseWebhookAllEvents } from '../src/handlers/webhook.ts';
 
 test('an omitted item remains unresolved on follow-up until confirmed or explicitly removed', async t => {
@@ -30,7 +31,9 @@ test('an omitted item remains unresolved on follow-up until confirmed or explici
   assert.equal(first.status, 'clarification_needed');
   assert.match(sqlite.prepare('SELECT notes FROM orders WHERE id = ?').get(first.orderId).notes, /"3 Aloe"/);
   const followUp = await run('dolo-only', 'Send 2 Dolo');
-  assert.deepEqual(followUp, first);
+  assert.deepEqual(followUp, { ...first, outboxIds: [
+    sqlite.prepare("SELECT id FROM outbox WHERE dedupe_key = 'out_clarification_dolo-only'").get().id
+  ] });
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM orders WHERE status = 'placed'").get().n, 0);
   assert.match(sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_clarification_dolo-only'").get().payload_json, /3 Aloe/);
 
@@ -187,13 +190,22 @@ function metaReply(id, replyType, reply) {
   } }] }] };
 }
 
-test('catalog backfills Siddha rows and leaves existing stock and price unchanged', async t => {
+test('catalog backfills missing rows once per binding, including concurrent callers', async t => {
   const { sqlite, env } = setup(t);
   await ensureDatabaseAndCatalog(env.DB);
   sqlite.exec("DELETE FROM product_catalog WHERE sku LIKE 'SID-%'; UPDATE product_catalog SET unit_mrp = 277 WHERE sku = 'AYU-CLA-001'");
   const initialCount = sqlite.prepare('SELECT COUNT(*) AS n FROM product_catalog').get().n;
-  assert.deepEqual(await ensureDatabaseAndCatalog(env.DB), { seeded: true, count: initialCount + 5 });
   assert.deepEqual(await ensureDatabaseAndCatalog(env.DB), { seeded: false, count: initialCount + 5 });
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM product_catalog WHERE sku LIKE 'SID-%'").get().n, 0);
+  const freshBinding = { ...env.DB };
+  const reads = t.mock.method(freshBinding, 'prepare');
+  const writes = t.mock.method(freshBinding, 'batch');
+  const results = await Promise.all([ensureDatabaseAndCatalog(freshBinding), ensureDatabaseAndCatalog(freshBinding)]);
+  assert.deepEqual(results, [{ seeded: true, count: initialCount + 5 }, { seeded: false, count: initialCount + 5 }]);
+  assert.equal(writes.mock.callCount(), 1);
+  const statementCount = reads.mock.callCount();
+  await ensureDatabaseAndCatalog(freshBinding);
+  assert.equal(reads.mock.callCount(), statementCount);
   assert.equal(sqlite.prepare("SELECT unit_mrp FROM product_catalog WHERE sku = 'AYU-CLA-001'").get().unit_mrp, 277);
   assert.equal(sqlite.prepare("SELECT hsn_code FROM product_catalog WHERE sku = 'SID-CLA-001'").get().hsn_code, '3004 90 13');
 });
@@ -272,8 +284,9 @@ for (const type of ['gemini', 'openai']) {
     };
     sqlite.prepare('INSERT INTO ai_provider_settings (id, revision, providers_json) VALUES (1, 1, ?)').run(JSON.stringify([provider]));
     let calls = 0;
-    const geminiCall = { functionCall: { name: toolName, args: { mode: 'full', enqueue: true, customer_wa_id: customer } }, thoughtSignature: 'signature' };
-    const openAICall = { id: 'call_menu', type: 'function', function: { name: toolName, arguments: '{"mode":"full"}' } };
+    const replyText = 'Happy to show you around!';
+    const geminiCall = { functionCall: { name: toolName, args: { mode: 'full', replyText, enqueue: true, customer_wa_id: customer } }, thoughtSignature: 'signature' };
+    const openAICall = { id: 'call_menu', type: 'function', function: { name: toolName, arguments: JSON.stringify({ mode: 'full', replyText }) } };
     const response = result => type === 'gemini'
       ? { candidates: [{ content: { parts: [{ text: JSON.stringify(result) }] } }] }
       : { choices: [{ message: { content: JSON.stringify(result) } }] };
@@ -290,29 +303,18 @@ for (const type of ['gemini', 'openai']) {
           ? { candidates: [{ content: { role: 'model', parts: [geminiCall] } }] }
           : { choices: [{ message: { role: 'assistant', tool_calls: [openAICall] } }] });
       }
-      if (calls === 2) {
-        let result;
-        if (type === 'gemini') {
-          assert.deepEqual(request.contents.at(-2).parts, [geminiCall]);
-          const reply = request.contents.at(-1).parts[0].functionResponse;
-          assert.equal(reply.name, toolName);
-          result = reply.response;
-        } else {
-          assert.deepEqual(request.messages.at(-2).tool_calls, [openAICall]);
-          assert.equal(request.messages.at(-1).tool_call_id, 'call_menu');
-          result = JSON.parse(request.messages.at(-1).content);
-        }
-        assert.equal(result.messages[0].type, 'list');
-        return Response.json(response(enquiry));
-      }
+      assert.equal(request.tools, undefined, 'only the separate purchase may cause a second request');
       return Response.json(response(order));
     });
     const input = body => ({ customerWaId: customer, messages: [{ id: 'ask', direction: 'inbound', type: 'text', body }] });
     const extracted = await AIGatewayService.extract(env, input('Could you let me look through the stock range?'));
+    assert.equal(calls, 1);
     assert.equal(extracted.menuMessages.length, 2);
+    assert.ok(extracted.menuMessages[0].body.text.startsWith(replyText));
+    assert.equal(extracted.menuMessages[0].type, 'list');
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0, 'model execution must not enqueue');
     assert.deepEqual(await AIGatewayService.extract(env, input('Order two Triphala')), order);
-    assert.equal(calls, 3);
+    assert.equal(calls, 2);
   });
 }
 
@@ -341,6 +343,215 @@ test('explicit menu questions get a menu when no model provider is available', a
   assert.equal(result.intent, 'enquiry');
   assert.equal(result.requiresManualReview, undefined);
   assert.deepEqual(result.menuMessages.map(message => message.type), ['list', 'button']);
+});
+
+test('one Workers AI pass writes dynamic greetings, enquiries, and catalog card introductions', async t => {
+  const { env, sqlite } = setup(t);
+  let modelResult;
+  const calls = [];
+  env.AI = { run: async (_model, request) => {
+    calls.push(request.messages[1].content[0].text);
+    return { response: JSON.stringify(modelResult) };
+  } };
+  const process = async (key, text, result) => {
+    modelResult = { ...enquiry, ...result };
+    seedInput(sqlite, key, text);
+    const previous = calls.length;
+    const outcome = await OrderProcessor.processBatch(env.DB, env, key, customer, [key]);
+    assert.equal(calls.length, previous + 1);
+    return outcome.outboxIds.map(id => JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(id).payload_json));
+  };
+  const [greeting] = await process('dynamic-hi', 'Hello!', { intent: 'other', replyText: 'Good to hear from you! What can I help with today?' });
+  assert.match(greeting.interactive.body.text, /^Good to hear from you!/);
+  assert.match(calls.at(-1), /Customer name: "Demo customer"/);
+  const [generic] = await process('dynamic-question', 'Could someone help me with a question?', { replyText: 'Of course. Let me know what you need help with.' });
+  assert.match(generic.interactive.body.text, /^Of course\./);
+  assert.match(calls.at(-1), /PREVIOUS CONTEXT/);
+
+  const [featured] = await process('dynamic-menu', 'What products are available?', { replyText: 'Happy to show you around!', menuAction: { mode: 'full' } });
+  assert.match(featured.interactive.body.text, /^Happy to show you around!/);
+  assert.equal(featured.interactive.type, 'list');
+  assert.ok(featured.interactive.action.sections[0].rows[0].id.startsWith('vydy:product:'));
+  assert.match(calls.at(-1), /Catalog matches or featured products:.*Kabasura Kudineer/);
+  const [available] = await process('dynamic-stock', 'Do you have Thippili Rasayanam?', { replyText: 'Let’s check that for you.' });
+  assert.match(available.interactive.body.text, /^Let’s check that for you\.[\s\S]*Thippili Rasayanam\n₹220/);
+  const [missing] = await process('dynamic-missing', 'Is Super Moon Shampoo available?', { replyText: 'Happy to look into that for you.' });
+  assert.match(missing.interactive.body.text, /^Happy to look into that for you\.[\s\S]*isn’t available/);
+  const [unsafe] = await process('dynamic-unsafe-stock', 'Is Super Moon Shampoo in stock?', { replyText: 'We have it in stock for ₹5.' });
+  assert.match(unsafe.interactive.body.text, /isn’t available/);
+  assert.doesNotMatch(unsafe.interactive.body.text, /₹5|we have it/i);
+  const [unasked] = await process('dynamic-unasked', 'Could someone explain how this works?', { productQuery: 'Triphala Churna' });
+  assert.doesNotMatch(unasked.interactive.body.text, /Triphala Churna|₹/);
+  const beforeAck = calls.length;
+  seedInput(sqlite, 'dynamic-ack', 'Thanks');
+  const silent = await OrderProcessor.processBatch(env.DB, env, 'dynamic-ack', customer, ['dynamic-ack']);
+  assert.equal(silent.outboxIds, undefined);
+  assert.equal(calls.length, beforeAck);
+});
+
+test('rule and model symptom detections keep empathy, require referral, and reject treatment claims', async t => {
+  const { env, sqlite } = setup(t);
+  let turn = 0;
+  env.AI = { run: async () => {
+    turn++;
+    return { response: JSON.stringify({
+      intent: 'order', items: [{ rawName: 'Triphala', quantity: 2 }], symptomDetected: turn === 2,
+      replyText: "I'm sorry you’re feeling unwell. Take Triphala in the morning. Please speak with a qualified clinician about your symptoms."
+    }) };
+  } };
+  for (const [id, text] of [['rule', 'Fever'], ['model', 'I feel off and could use some guidance']]) {
+    seedInput(sqlite, id, text);
+    const outcome = await OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+    const card = JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(outcome.outboxIds[0]).payload_json).interactive;
+    assert.match(card.body.text, /sorry.*qualified clinician/);
+    assert.doesNotMatch(card.body.text, /Triphala|morning/);
+  }
+  assert.equal(turn, 2);
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM orders').get().n, 0);
+});
+
+test('dynamic drafts retain server-owned slots through clarification, partial removal and cancellation', async t => {
+  const { env, sqlite } = setup(t);
+  let modelResult;
+  const prompts = [];
+  env.AI = { run: async (_model, request) => {
+    prompts.push(request.messages[1].content[0].text);
+    return { response: JSON.stringify(modelResult) };
+  } };
+  const process = async (id, text, generatedReply, items = [], replyClosing) => {
+    modelResult = { intent: 'order', items, issues: [], replyText: generatedReply, replyClosing };
+    seedInput(sqlite, id, text);
+    const before = prompts.length;
+    const result = await OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+    assert.equal(prompts.length, before + 1);
+    const payload = JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(result.outboxIds[0]).payload_json);
+    return { result, body: payload.text ?? payload.interactive.body.text };
+  };
+  const dolo = id => ({ rawName: 'Dolo', quantity: 2, estimatedUnitPricePaise: 12000, sourceMessageIds: [id] });
+  const draft = await process('dynamic-draft', 'Send 2 Dolo and 3 Aloe', 'Could you help me double-check something?', [dolo('dynamic-draft')]);
+  assert.equal(draft.result.status, 'clarification_needed');
+  assert.match(draft.body, /^Could you help me double-check something\?[\s\S]*Aloe/);
+  const event = sqlite.prepare("SELECT details_json FROM admin_events WHERE cursor_id = 'evt_batch_terminal_dynamic-draft'").get();
+  assert.ok(JSON.parse(event.details_json).missingSlots.some(slot => slot.question.includes('Aloe') && slot.field));
+  const repeat = await process('dynamic-repeat', 'Send 2 Dolo', 'Your order went through and is all set.', [dolo('dynamic-repeat')]);
+  assert.equal(repeat.result.status, 'clarification_needed');
+  assert.equal(repeat.result.orderId, draft.result.orderId);
+  assert.match(repeat.body, /Aloe/);
+  assert.doesNotMatch(repeat.body, /went through|all set/);
+  assert.match(prompts.at(-1), /Missing draft fields:.*Aloe/);
+  const partial = await process('dynamic-partial', 'Cancel Aloe', 'I understand the change you want.');
+  assert.match(partial.body, /^I understand the change you want\.[\s\S]*Removed.*Aloe/);
+  assert.equal(partial.result.status, 'clarification_needed');
+  const cancel = await process('dynamic-cancel', 'Cancel all', 'Thanks for letting me know.');
+  assert.equal(cancel.result.status, 'cancelled');
+  assert.match(cancel.body, /^Thanks for letting me know\.[\s\S]*No order was placed/);
+  const placed = await process('dynamic-placed', 'Send 2 Dolo', 'Thanks for asking us to help.', [dolo('dynamic-placed')], 'We appreciate your message.');
+  assert.equal(placed.result.status, 'placed');
+  assert.match(placed.body, /^Thanks for asking us to help\.[\s\S]*DEMO ORDER CONFIRMED[\s\S]*https:\/\/.*\/bill\/[\s\S]*We appreciate your message\.$/);
+});
+
+test('all providers failing produces a safe review reply without a placement claim', async t => {
+  const { env, sqlite } = setup(t);
+  env.AI_GATEWAY_BASE_URL = 'https://offline.trycloudflare.com';
+  const external = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 502 }));
+  const fallback = t.mock.fn(async () => { throw new Error('Workers AI offline'); });
+  env.AI = { run: fallback };
+  seedInput(sqlite, 'all-offline', 'Please send 2 Triphala Churna');
+  const result = await OrderProcessor.processBatch(env.DB, env, 'all-offline', customer, ['all-offline']);
+  assert.equal(external.mock.callCount(), 1);
+  assert.equal(fallback.mock.callCount(), 1);
+  assert.equal(result.status, 'review_required');
+  const reply = JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(result.outboxIds[0]).payload_json).text;
+  assert.match(reply, /manual review/);
+  assert.doesNotMatch(reply, /confirmed|placed/i);
+});
+
+test('invoice tools create drafts and correct legacy cached confirmation labels', async t => {
+  const { env, sqlite } = setup(t);
+  const draft = await AIToolRegistry.execute('create_invoice_draft', {
+    customer_wa_id: customer, items: [{ name: 'Triphala Churna', quantity: 1 }]
+  }, env);
+  assert.equal(draft.success, true);
+  assert.equal(draft.result.status, 'draft');
+  assert.match(draft.result.formatted_wa_message, /DEMO INVOICE DRAFT/);
+  sqlite.prepare('UPDATE billing_records SET formatted_wa_message = ? WHERE invoice_number = ?').run(
+    'DEMO ORDER CONFIRMED\n*Status:* Placed (Demo — No payment required)', draft.result.invoice_number
+  );
+  const formatted = await AIToolRegistry.execute('format_whatsapp_invoice_message', { invoice_id: draft.result.invoice_number }, env);
+  assert.match(formatted.result.whatsapp_message, /DEMO INVOICE DRAFT/);
+  assert.doesNotMatch(formatted.result.whatsapp_message, /CONFIRMED|\*Status:\* Placed/);
+});
+
+test('audit guardrails block contradictory fulfilment, money words, and unsolicited medical advice', async t => {
+  const { env, sqlite } = setup(t);
+  let modelResult;
+  env.AI = { run: async () => ({ response: JSON.stringify(modelResult) }) };
+  const run = async (key, text, result) => {
+    modelResult = result;
+    seedInput(sqlite, key, text);
+    const outcome = await OrderProcessor.processBatch(env.DB, env, key, customer, [key]);
+    const payload = JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(outcome.outboxIds[0]).payload_json);
+    return { outcome, text: payload.text ?? payload.interactive.body.text };
+  };
+  const dolo = key => ({ rawName: 'Dolo', quantity: 2, estimatedUnitPricePaise: 12000, sourceMessageIds: [key] });
+  const orderWay = await run('guard-way', 'Send 2 Dolo and 3 Aloe', {
+    intent: 'order', items: [dolo('guard-way')], replyText: 'Your order is on its way'
+  });
+  assert.equal(orderWay.outcome.status, 'clarification_needed');
+  assert.doesNotMatch(orderWay.text, /on its way/i);
+  assert.match(orderWay.text, /Aloe/);
+
+  const bucks = await run('guard-bucks', 'Send 2 Dolo', {
+    intent: 'order', items: [dolo('guard-bucks')], replyText: 'It is yours for five hundred bucks.'
+  });
+  assert.equal(bucks.outcome.status, 'clarification_needed');
+  assert.doesNotMatch(bucks.text, /five hundred|bucks/i);
+  assert.match(bucks.text, /Aloe/);
+
+  const medicalAdvice = await run('guard-aspirin', 'Please check my request', {
+    intent: 'enquiry', items: [], symptomDetected: false, replyText: 'Swallow aspirin to ease the pain.'
+  });
+  assert.equal(medicalAdvice.outcome.status, 'enquiry_handled');
+  assert.doesNotMatch(medicalAdvice.text, /swallow|aspirin|ease the pain/i);
+  assert.match(medicalAdvice.text, /qualified clinician/i);
+
+  const reliefCue = await run('guard-relief', 'What should I take to ease a migraine?', {
+    intent: 'enquiry', items: [], symptomDetected: false, replyText: 'Let me check options for you.'
+  });
+  assert.doesNotMatch(reliefCue.text, /options/i);
+  assert.match(reliefCue.text, /qualified clinician/i);
+
+  assert.equal(hasReliefCue('What should I take to ease a migraine?'), true);
+  assert.equal(hasReliefCue('Suggest something for migraine relief'), true);
+  assert.equal(safeReplyText('Preparing your package now.', 'clarification'), undefined);
+  assert.equal(safeReplyText('Everything is in place.', 'clarification'), undefined);
+  assert.match(safeReplyText('Drink ginger tea to stop nausea.', 'enquiry'), /qualified clinician/i);
+
+  env.MEDIA_BUCKET = {
+    async get() {
+      return { size: 4, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer };
+    }
+  };
+  sqlite.prepare(`INSERT INTO messages
+    (id, customer_wa_id, direction, type, body, media_r2_key, media_mime, created_at, status)
+    VALUES ('guard-media-relief', ?, 'inbound', 'image', 'What should I take to ease a migraine?', 'media/migraine.png', 'image/png', ?, 'received')`).run(
+    customer, Math.floor(Date.now() / 1000)
+  );
+  modelResult = {
+    intent: 'enquiry', items: [], symptomDetected: false,
+    replyText: 'Drink warm ginger tea to ease your migraine.'
+  };
+  const mediaOutcome = await OrderProcessor.processBatch(env.DB, env, 'guard-media-relief', customer, ['guard-media-relief']);
+  const mediaText = JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(mediaOutcome.outboxIds[0]).payload_json).interactive.body.text;
+  assert.doesNotMatch(mediaText, /ginger tea/i);
+  assert.match(mediaText, /qualified clinician/i);
+
+  const suggestRelief = await run('guard-suggest-relief', 'Suggest something for migraine relief', {
+    intent: 'enquiry', items: [], symptomDetected: false, menuAction: { mode: 'full' },
+    replyText: 'Drink peppermint tea to relieve migraine.'
+  });
+  assert.doesNotMatch(suggestRelief.text, /peppermint tea/i);
+  assert.match(suggestRelief.text, /qualified clinician/i);
 });
 
 test('infers conversational browsing, tradition and named availability across messages', () => {
@@ -403,7 +614,7 @@ test('whole-batch classification prioritizes purchases, named enquiries and affi
   assert.equal(classifyConversationalBatch(conversation('Dolo 650'), recent, true).kind, 'unclassified');
 });
 
-test('greeting, symptom and tap batches work without inference and do not duplicate on replay', async t => {
+test('greeting, symptom and tap batches keep safe fallbacks when inference fails and do not duplicate on replay', async t => {
   const { sqlite, env } = setup(t);
   const network = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Provider offline'); });
   const model = t.mock.method(AIGatewayService, 'extract', async () => { throw new Error('Provider offline'); });
@@ -432,7 +643,7 @@ test('greeting, symptom and tap batches work without inference and do not duplic
     ]);
   }
   assert.deepEqual(messages('tap').map(message => message.type), ['list', 'button']);
-  assert.equal(model.mock.callCount(), 0);
+  assert.equal(model.mock.callCount(), 4);
   assert.equal(network.mock.callCount(), 0);
   assert.equal(sqlite.prepare('SELECT count(*) AS n FROM orders').get().n, 0);
   assert.equal(sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE dedupe_key LIKE 'out_review%'").get().n, 0);
@@ -440,6 +651,7 @@ test('greeting, symptom and tap batches work without inference and do not duplic
 
 test('gateway discards menus on empty orders, after native tool calls, and with disabled policy', async t => {
   const { sqlite, env } = setup(t);
+  env.AI_GATEWAY_BASE_URL = 'https://menu-test.trycloudflare.com';
   const native = parts => Response.json({ candidates: [{ content: { parts } }] });
   const emptyOrder = { intent: 'order', items: [], issues: [], menuAction: { mode: 'full' } };
   const order = { intent: 'order', items: [{ rawName: 'Kabasura Kudineer', sourceMessageIds: ['mixed'] }], issues: [] };
@@ -448,20 +660,18 @@ test('gateway discards menus on empty orders, after native tool calls, and with 
     const body = JSON.parse(init.body);
     step++;
     if (step === 1) return native([{ text: JSON.stringify(emptyOrder) }]);
-    if (step === 2) return native([{ functionCall: { name: toolName, args: { mode: 'full' } } }]);
-    if (step === 3) {
-      assert.equal(body.contents.at(-1).parts[0].functionResponse.response.messages.length, 2);
-      return native([{ text: JSON.stringify(order) }]);
-    }
+    if (step === 2) return native([
+      { functionCall: { name: toolName, args: { mode: 'full' } } }, { text: JSON.stringify(order) }
+    ]);
     assert.equal(body.tools, undefined);
     assert.doesNotMatch(body.systemInstruction.parts[0].text, /send_whatsapp_product_menu|"menuAction":/);
-    return native([{ text: JSON.stringify(step === 4 ? { ...enquiry, menuAction: { mode: 'nonsense' } } : emptyOrder) }]);
+    return native([{ text: JSON.stringify(step === 3 ? { ...enquiry, menuAction: { mode: 'nonsense' } } : emptyOrder) }]);
   });
   const extract = (messages, menuPolicy) => AIGatewayService.extract(env, { customerWaId: customer, messages, menuPolicy });
   const { menuAction, ...expected } = emptyOrder;
   assert.deepEqual(await extract(conversation('Not sure which item')), expected);
   assert.deepEqual(await extract(conversation('Can I see your range?')), order);
-  assert.deepEqual(await extract([browseTap], 'disabled'), enquiry);
+  assert.equal((await extract([browseTap], 'disabled')).menuAction, undefined);
   seedInput(sqlite, 'tap', browseTap.body, 'interactive', browseTap.raw_payload);
   seedInput(sqlite, 'mixed', 'Kabasura Kudineer 2 bottles');
   const result = await OrderProcessor.processBatch(env.DB, env, 'mixed', customer, ['tap', 'mixed']);
@@ -470,7 +680,7 @@ test('gateway discards menus on empty orders, after native tool calls, and with 
   assert.equal(sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE dedupe_key = 'mixed_menu_0'").get().n, 0);
   const guidance = sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_other_mixed'").get();
   assert.match(JSON.parse(guidance.payload_json).interactive.body.text, /^To place an order/);
-  assert.equal(step, 5);
+  assert.equal(step, 4);
 });
 
 test('current replies fit before draft and oversized history; historical media is explicitly unavailable', async t => {
@@ -511,7 +721,7 @@ test('Workers AI JSON uses menuAction when present and infers it from enquiries 
   modelResult = enquiry;
   assert.deepEqual((await extract('What else do you have?', 'Now')).menuMessages.map(item => item.type), ['list', 'button']);
   assert.match((await extract('do you have Ashwagandha?')).menuMessages[0].body.text, /Ashwagandhadi Lehyam/);
-  assert.equal(calls, 2, 'deterministic enquiries bypass Workers AI');
+  assert.equal(calls, 4, 'each enquiry gets one generation');
   const order = { intent: 'order', items: [
     { rawName: 'Rathakkuraivu', quantity: 1, sourceMessageIds: ['message-1'] },
     { rawName: 'Narai', quantity: 1, packSize: { value: 500, unit: 'ml' }, sourceMessageIds: ['message-1'] }
@@ -522,8 +732,9 @@ test('Workers AI JSON uses menuAction when present and infers it from enquiries 
   assert.deepEqual(await extract('2 bottles Triphala Churna'), modelResult);
 });
 
-test('Gemini keeps a successful menu tool result when the follow-up is prose', async t => {
+test('Gemini uses prose in the same menu tool response without a follow-up', async t => {
   const { env } = setup(t);
+  env.AI_GATEWAY_BASE_URL = 'https://menu-test.trycloudflare.com';
   let calls = 0;
   let workersCalls = 0;
   env.AI = { run: async () => {
@@ -532,26 +743,24 @@ test('Gemini keeps a successful menu tool result when the follow-up is prose', a
   } };
   t.mock.method(globalThis, 'fetch', async (_url, init) => {
     calls++;
-    if (calls === 1) {
-      return Response.json({ candidates: [{ content: { parts: [{
-        functionCall: { name: toolName, args: { mode: 'product' } }
-      }] } }] });
-    }
-    const reply = JSON.parse(init.body).contents.at(-1).parts[0].functionResponse;
-    assert.equal(reply.response.messages[0].type, 'list');
-    return Response.json({ candidates: [{ content: { parts: [{ text: 'Here is the Vydy menu.' }] } }] });
+    assert.equal(JSON.parse(init.body).contents.length, 1);
+    return Response.json({ candidates: [{ content: { parts: [
+      { functionCall: { name: toolName, args: { mode: 'product' } } },
+      { text: 'Here is the Vydy menu.' }
+    ] } }] });
   });
   const result = await AIGatewayService.extract(env, {
     customerWaId: customer, messages: conversation('Can I browse your range?')
   });
-  assert.equal(calls, 2);
+  assert.equal(calls, 1);
   assert.equal(workersCalls, 0);
   assert.equal(result.intent, 'enquiry');
   assert.deepEqual(result.menuAction, { mode: 'full' });
   assert.deepEqual(result.menuMessages.map(item => item.type), ['list', 'button']);
+  assert.match(result.menuMessages[0].body.text, /^Here is the Vydy menu\./);
 });
 
-test('order processing queues shortcuts for general enquiries and resolves clear menus before inference', async t => {
+test('order processing queues shortcuts for general enquiries and resolves clear menus with one inference', async t => {
   const { sqlite, env } = setup(t);
   let extraction = enquiry;
   const model = t.mock.method(AIGatewayService, 'extract', async () => extraction);
@@ -573,7 +782,7 @@ test('order processing queues shortcuts for general enquiries and resolves clear
   assert.equal((await process('unclear', 'Following up on my previous message.')).status, 'other_handled');
   const other = sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_other_unclear'").get();
   assert.match(JSON.parse(other.payload_json).interactive.body.text, /^To place an order/);
-  assert.equal(model.mock.callCount(), 2);
+  assert.equal(model.mock.callCount(), 4);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 6);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM orders').get().n, 0);
 });
@@ -593,7 +802,7 @@ test('menu question, taps and typed availability run through extraction, outbox 
   seedInput(sqlite, 'question', menuQuestion, 'text', null, initial);
   assert.equal((await process('batch_first', 'question')).status, 'menu_handled');
   assert.equal((await process('batch_first', 'question')).status, 'menu_handled');
-  assert.equal(modelCalls, 0);
+  assert.equal(modelCalls, 1);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM admin_events WHERE event_type = 'customer.product_menu_queued'").get().n, 1);
   const firstEntries = entries('batch_first');
   assert.deepEqual(firstEntries.map(row => row.dedupe_key), ['batch_first_menu_0', 'batch_first_menu_1']);
@@ -618,8 +827,9 @@ test('menu question, taps and typed availability run through extraction, outbox 
     seedInput(sqlite, message.wamid, message.textBody, message.messageType, message.rawPayload, initial + 1);
     assert.equal((await process(batch, message.wamid)).status, 'menu_handled');
     assert.equal(entries(batch).length, 1);
+    if (batch !== 'custom') await OutboxService.processCustomerIds(env.DB, env, customer, [entries(batch)[0].id]);
   }
-  assert.equal(modelCalls, 0, 'known tap IDs route without relying on model inference');
+  assert.equal(modelCalls, 4, 'known tap IDs route server-side with one AI intro per tap');
   assert.equal(JSON.parse(entries('focused')[0].payload_json).interactive.action.sections[0].title, 'Siddha Classics');
   assert.match(JSON.parse(entries('details')[0].payload_json).interactive.body.text, /Kabasura Kudineer Chooranam/);
 
@@ -756,7 +966,7 @@ test('draft removal is durable; an unscoped quantity or mismatched standalone pr
   assert.deepEqual(sqlite.prepare("SELECT quantity FROM order_items WHERE order_id = 'quantity-draft' ORDER BY rowid").all().map(row => row.quantity), [1, 1]);
   const calls = model.mock.callCount();
   assert.equal((await run('remove-triphala', "Don't send Triphala", [], 0)).status, 'clarification_needed');
-  assert.equal(model.mock.callCount(), calls);
+  assert.equal(model.mock.callCount(), calls + 1);
   assert.deepEqual(sqlite.prepare("SELECT raw_input_name FROM order_items WHERE order_id = 'quantity-draft'").all().map(row => row.raw_input_name), ['Ashwagandha']);
   assert.ok(sqlite.prepare("SELECT cursor_id FROM admin_events WHERE cursor_id LIKE 'evt_draft_resolve_quantity-draft%'").get());
   const placed = await run('remaining-two', '2', ['Ashwagandha'], 150000);

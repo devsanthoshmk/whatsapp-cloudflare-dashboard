@@ -165,7 +165,8 @@ test('BillingEngine: WhatsApp invoice message formats PLACED demo order banner a
     '919876543210',
     calc,
     'Santhosh',
-    'https://vydy-demo.example.com/bill/demo-token-123'
+    'https://vydy-demo.example.com/bill/demo-token-123',
+    'placed'
   );
 
   assert.ok(formatted.includes('DEMO ORDER CONFIRMED'));
@@ -176,4 +177,8 @@ test('BillingEngine: WhatsApp invoice message formats PLACED demo order banner a
   assert.ok(!formatted.includes('vydy.ayush@icici'));
   assert.ok(!formatted.includes('Licensed Ayurvedic & Herbal Dispensary'));
   assert.ok(!formatted.includes('UPI / GPay'));
+  const draft = BillingEngine.formatWhatsAppInvoice('DRAFT-TEST', '919876543210', calc);
+  assert.match(draft, /DEMO INVOICE DRAFT/);
+  assert.match(draft, /\*Status:\* Draft/);
+  assert.doesNotMatch(draft, /DEMO ORDER CONFIRMED|\*Status:\* Placed/);
 });

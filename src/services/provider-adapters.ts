@@ -10,7 +10,7 @@ export interface ProviderRequest {
   userParts: any[];
   tool?: {
     definition: AIToolDefinition;
-    execute: (args: unknown) => Promise<Record<string, unknown>>;
+    complete: (args: unknown, text: string) => string;
   };
 }
 
@@ -41,7 +41,8 @@ export async function invokeProvider(env: Env, provider: Provider, request: Prov
     let apiKey: string | undefined;
     try { apiKey = await providerKey(provider, env); } catch { throw new ProviderFailure('KEY_UNAVAILABLE'); }
     if (!apiKey) throw new ProviderFailure('KEY_UNAVAILABLE');
-    const base = validateProviderUrl(provider.baseUrl || '', env);
+    if (!provider.baseUrl?.trim()) throw new ProviderFailure('URL_UNAVAILABLE');
+    const base = validateProviderUrl(provider.baseUrl, env);
     const native = provider.type === 'gemini';
     const endpoint = native ? `${base.replace(/\/v1beta$/, '')}/v1beta/models/${encodeURIComponent(provider.model)}:generateContent` : `${base.replace(/\/v1$/, '')}/v1/chat/completions`;
     const contents: any[] = [{ role: 'user', parts: request.userParts }];
@@ -60,55 +61,49 @@ export async function invokeProvider(env: Env, provider: Provider, request: Prov
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (new URL(base).hostname === 'generativelanguage.googleapis.com' && native) headers['x-goog-api-key'] = apiKey;
     else headers.Authorization = `Bearer ${apiKey}`;
-    const runTool = async (name: unknown, args: unknown) => {
-      if (!tool || name !== tool.definition.name) return { error: 'Unknown tool.' };
-      return await tool.execute(args);
+    const completeTool = (name: unknown, args: unknown, text: string) => {
+      if (!tool || name !== tool.definition.name) throw new ProviderFailure('INVALID_OUTPUT');
+      return tool.complete(args, text);
     };
-    for (let round = 0; round < 4; round++) {
-      const response = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), signal: controller.signal, redirect: 'error' });
-      if (!response.ok) throw new ProviderFailure(`HTTP_${response.status}`);
-      const data: any = await response.json();
-      if (native) {
-        const candidate = data?.candidates?.[0];
-        if (candidate?.finishReason === 'MAX_TOKENS') throw new ProviderFailure('OUTPUT_TRUNCATED');
-        const parts = candidate?.content?.parts;
-        if (!Array.isArray(parts)) throw new ProviderFailure('INVALID_OUTPUT');
-        const calls = parts.flatMap(part => part.functionCall ? [part.functionCall] : []);
-        if (tool && calls.length) {
-          const replies = [];
-          for (const call of calls.slice(0, 10)) {
-            const result = await runTool(call.name, call.args);
-            replies.push({ functionResponse: { name: call.name, ...(call.id ? { id: call.id } : {}), response: result } });
-          }
-          if (calls.length > replies.length) throw new ProviderFailure('TOOL_CALL_LIMIT');
-          contents.push({ ...candidate.content, role: 'model' }, { role: 'user', parts: replies });
-          continue;
-        }
-        const output = parts.filter(part => !part.thought && typeof part.text === 'string').map(part => part.text).join('\n');
-        if (!output) throw new ProviderFailure('INVALID_OUTPUT');
-        return output;
-      }
-      const choice = data?.choices?.[0];
-      if (choice?.finish_reason === 'length') throw new ProviderFailure('OUTPUT_TRUNCATED');
-      const message = choice?.message;
-      if (tool && Array.isArray(message?.tool_calls) && message.tool_calls.length) {
-        if (message.tool_calls.length > 10) throw new ProviderFailure('TOOL_CALL_LIMIT');
-        messages.push({ role: 'assistant', content: message.content ?? null, tool_calls: message.tool_calls });
-        for (const call of message.tool_calls) {
-          let args: unknown;
-          try { args = JSON.parse(call.function?.arguments); } catch { /* handled by the tool's validation */ }
-          const result = await runTool(call.function?.name, args);
-          messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
-        }
-        continue;
-      }
-      if (typeof message?.content !== 'string') throw new ProviderFailure('INVALID_OUTPUT');
-      return message.content;
+    const body = JSON.stringify(payload);
+    let response: Response;
+    try {
+      response = await fetch(endpoint, { method: 'POST', headers, body, signal: controller.signal, redirect: 'error' });
+    } catch {
+      throw new ProviderFailure(controller.signal.aborted ? 'TIMEOUT' : 'CONNECT_ERROR');
     }
-    throw new ProviderFailure('TOOL_CALL_LIMIT');
+    if (!response.ok) throw new ProviderFailure(`HTTP_${response.status}`);
+    let data: any;
+    try { data = await response.json(); }
+    catch { throw new ProviderFailure(controller.signal.aborted ? 'TIMEOUT' : 'INVALID_RESPONSE'); }
+    if (native) {
+      const candidate = data?.candidates?.[0];
+      if (candidate?.finishReason === 'MAX_TOKENS') throw new ProviderFailure('OUTPUT_TRUNCATED');
+      const parts = candidate?.content?.parts;
+      if (!Array.isArray(parts)) throw new ProviderFailure('INVALID_OUTPUT');
+      const output = parts.filter(part => !part.thought && typeof part.text === 'string').map(part => part.text).join('\n');
+      const calls = parts.flatMap(part => !part.thought && part.functionCall ? [part.functionCall] : []);
+      if (calls.length > 1) throw new ProviderFailure('TOOL_CALL_LIMIT');
+      if (calls.length === 1) return completeTool(calls[0].name, calls[0].args, output);
+      if (!output) throw new ProviderFailure('INVALID_OUTPUT');
+      return output;
+    }
+    const choice = data?.choices?.[0];
+    if (choice?.finish_reason === 'length') throw new ProviderFailure('OUTPUT_TRUNCATED');
+    const message = choice?.message;
+    const calls = message?.tool_calls;
+    if (Array.isArray(calls) && calls.length) {
+      if (calls.length > 1) throw new ProviderFailure('TOOL_CALL_LIMIT');
+      const call = calls[0].function;
+      let args: unknown;
+      try { args = JSON.parse(call?.arguments); } catch { throw new ProviderFailure('INVALID_OUTPUT'); }
+      return completeTool(call?.name, args, typeof message.content === 'string' ? message.content : '');
+    }
+    if (typeof message?.content !== 'string') throw new ProviderFailure('INVALID_OUTPUT');
+    return message.content;
   };
   try {
     return await Promise.race([attempt(), new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new ProviderFailure('TIMEOUT')); }, Math.max(1, timeoutMs)); })]);
-  } catch (error) { if (error instanceof ProviderFailure) throw error; throw new ProviderFailure('TRANSPORT_OR_INVALID_RESPONSE'); }
+  } catch (error) { if (error instanceof ProviderFailure) throw error; throw new ProviderFailure('INVALID_RESPONSE'); }
   finally { if (timer) clearTimeout(timer); }
 }

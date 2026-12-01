@@ -96,12 +96,12 @@ export class CatalogValidationService {
         catalogReady = true;
       }
       let matchedProduct = await db.prepare(
-        'SELECT * FROM product_catalog WHERE LOWER(sku) = LOWER(?1) AND is_active = 1'
+        'SELECT * FROM product_catalog WHERE sku = ?1 COLLATE NOCASE AND is_active = 1'
       ).bind(cleanName).first<any>();
 
       if (!matchedProduct) {
         matchedProduct = await db.prepare(
-          'SELECT * FROM product_catalog WHERE (LOWER(name) = LOWER(?1) OR LOWER(classical_name) = LOWER(?1)) AND is_active = 1'
+          'SELECT * FROM product_catalog WHERE (name = ?1 COLLATE NOCASE OR classical_name = ?1 COLLATE NOCASE) AND is_active = 1'
         ).bind(cleanName).first<any>();
       }
 

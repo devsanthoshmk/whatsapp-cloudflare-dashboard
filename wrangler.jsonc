@@ -45,7 +45,6 @@
   "vars": {
     "PHONE_NUMBER_ID": "1443763802148612",
     "WABA_ID": "1372244598006760",
-    "AI_GATEWAY_BASE_URL": "https://prostores-employed-plumbing-pants.trycloudflare.com",
     "AI_GATEWAY_MODEL": "gemini-3.8-flash-low",
     "PUBLIC_APP_URL": "https://whatsapp-cloudflare-dashboard.sanpro.workers.dev",
     "MOCK_OUTBOUND": "false",

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { OrderProcessor, deriveBillToken, sha256Hex } from '../src/services/order-processor.ts';
 import { OutboxService } from '../src/services/outbox.ts';
+import { handleWebhookPost } from '../src/handlers/webhook.ts';
 
 test('draft cancellation counts unresolved item slots and persists the cancellation prompt', async t => {
   const now = Math.floor(Date.now() / 1000);
@@ -352,6 +353,13 @@ test('Real DO Lifecycle: Fast completion skips ACK and updates terminal marker',
     INSERT INTO inbound_markers (message_id, customer_wa_id, processed, created_at)
     VALUES ('wamid_002', '919876543211', 0, ${now});
   `);
+  d1.sqlite.prepare(`INSERT INTO customers (id, wa_id, phone_number, last_inbound_at, csw_expires_at, created_at, updated_at)
+    VALUES ('other', '919876543200', '919876543200', ?, ?, ?, ?)`).run(now, now + 3600, now, now);
+  for (let i = 0; i < 12; i++) {
+    await OutboxService.enqueue(d1, { dedupeKey: `backlog_${i}`, customerWaId: '919876543200',
+      payload: { to: '919876543200', type: 'text', text: 'older reply' } });
+  }
+  d1.sqlite.prepare("UPDATE outbox SET created_at = ? WHERE customer_wa_id = '919876543200'").run(now - 100);
 
   const env = {
     DB: d1,
@@ -392,6 +400,8 @@ test('Real DO Lifecycle: Fast completion skips ACK and updates terminal marker',
   };
 
   try {
+    await mockStorage.put('batch_state', { ...await mockStorage.get('batch_state'), readyAt: now * 1000 });
+    await mockStorage.setAlarm(null);
     await doInstance.alarm();
 
     assert.equal(ackDispatchedBeforeModel, false);
@@ -402,6 +412,8 @@ test('Real DO Lifecycle: Fast completion skips ACK and updates terminal marker',
 
     const order = d1.sqlite.prepare("SELECT status FROM orders WHERE customer_wa_id = '919876543211'").get();
     assert.equal(order.status, 'placed');
+    assert.equal(d1.sqlite.prepare("SELECT status FROM outbox WHERE customer_wa_id = '919876543211'").get().status, 'sent');
+    assert.equal(d1.sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE status = 'pending'").get().n, 12);
   } finally {
     AIGatewayService.extract = origExtract;
   }
@@ -454,6 +466,8 @@ test('Real DO Concurrency: Incoming message arriving DURING active AI extraction
   };
 
   try {
+    await mockStorage.put('batch_state', { ...await mockStorage.get('batch_state'), readyAt: now * 1000 });
+    await mockStorage.setAlarm(null);
     await doInstance.alarm();
 
     // Verify first batch placed
@@ -471,6 +485,259 @@ test('Real DO Concurrency: Incoming message arriving DURING active AI extraction
   } finally {
     AIGatewayService.extract = origExtract;
   }
+});
+
+test('DO schedules text at 1.5 seconds with a 4.5-second cap and accelerates for interactive replies', async t => {
+  const start = 1_800_000_000_000;
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const storage = createMockDOStorage();
+  const instance = new CustomerOrdersDO({ storage }, {});
+  const notify = (messageId, interactiveReply = false) => instance.fetch(new Request('http://do/notify', {
+    method: 'POST', body: JSON.stringify({ messageId, timestamp: 1, customerWaId: 'customer', interactiveReply })
+  }));
+  await notify('first');
+  assert.equal(await storage.getAlarm(), start + 1500);
+  now = start + 1200;
+  await notify('second');
+  assert.equal(await storage.getAlarm(), start + 2700);
+  now = start + 4000;
+  await notify('third');
+  assert.equal(await storage.getAlarm(), start + 4500);
+  await notify('tap', true);
+  assert.equal(await storage.getAlarm(), now + 10);
+  now += 5;
+  await notify('text-after-tap');
+  assert.equal(await storage.getAlarm(), start + 4010);
+});
+
+test('media completion wakes only an active batch waiting for that attachment', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const telemetry = t.mock.method(console, 'info', () => {});
+  const seconds = Math.floor(now / 1000);
+  const waId = '919876543253';
+  const storage = createMockDOStorage();
+  const env = { DB: d1, MOCK_OUTBOUND: 'true', AUTH_SECRET: 'test-only', ALLOW_UNSIGNED_WEBHOOKS: 'true' };
+  const instance = new CustomerOrdersDO({ storage }, env);
+  env.CUSTOMER_ORDERS_DO = {
+    idFromName: name => name,
+    get: name => {
+      assert.equal(name, waId);
+      return { fetch: (url, init) => instance.fetch(new Request(url, init)) };
+    }
+  };
+  let releaseDownload;
+  const response = new Promise(resolve => { releaseDownload = resolve; });
+  t.mock.method(globalThis, 'fetch', async () => response);
+  let finished;
+  await handleWebhookPost({
+    env,
+    req: { raw: { headers: new Headers() }, text: async () => JSON.stringify({
+      type: 'whatsapp.inbound_message.received', whatsappInboundMessage: {
+        wamid: 'attachment', from: waId, type: 'image', sendTime: new Date(seconds * 1000).toISOString(),
+        image: { link: 'https://api.ycloud.com/v2/media/test/download', mime_type: 'image/png' }
+      }
+    }) },
+    executionCtx: { waitUntil: promise => { finished = promise; } },
+    json: value => value,
+  });
+  now += 1500;
+  await storage.setAlarm(null);
+  await instance.alarm();
+  assert.equal(await storage.getAlarm(), now + 5000);
+  assert.equal(telemetry.mock.callCount(), 0);
+  const notify = messageId => instance.fetch(new Request('http://do/media-ready', {
+    method: 'POST', body: JSON.stringify({ messageId })
+  }));
+  await notify('unrelated');
+  assert.equal(await storage.getAlarm(), now + 5000);
+  releaseDownload(new Response(null, { status: 404 }));
+  await finished;
+  assert.match(d1.sqlite.prepare("SELECT body FROM messages WHERE id = 'attachment'").get().body, /MEDIA_FAILURE/);
+  assert.equal(await storage.getAlarm(), now + 10);
+  now += 10;
+  await storage.setAlarm(null);
+  await instance.alarm();
+  assert.equal(d1.sqlite.prepare('SELECT status FROM orders').get().status, 'review_required');
+  assert.equal(d1.sqlite.prepare('SELECT status FROM outbox').get().status, 'sent');
+  assert.equal(telemetry.mock.callCount(), 1);
+  const [entry] = telemetry.mock.calls[0].arguments;
+  const log = JSON.parse(entry);
+  assert.equal(log.event, 'order_stage_latency');
+  assert.equal(log.status, 'review_required');
+  assert.equal(log.doWaitMs, 1500);
+  assert.equal(log.mediaWaitMs, 10);
+  assert.equal(log.totalMs, 1510);
+  assert.equal(log.aiMs, 0);
+  for (const stage of ['d1ReadMs', 'outboxDispatchMs']) assert.ok(Number.isFinite(log[stage]) && log[stage] >= 0);
+  assert.ok(!entry.includes(waId));
+});
+
+test('outbox rate limits back off exponentially and permanent 4xx never send again', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const now = Math.floor(clock / 1000);
+  const waId = '919876543254';
+  d1.sqlite.prepare(`INSERT INTO customers (id, wa_id, phone_number, last_inbound_at, csw_expires_at, created_at, updated_at)
+    VALUES ('outbox-customer', ?, ?, ?, ?, ?, ?)`).run(waId, waId, now, now + 3600, now, now);
+  const env = { YCLOUD_WHATSAPP_FROM: '+919100000000' };
+  const first = await OutboxService.enqueue(d1, { dedupeKey: 'first', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'first' } });
+  const second = await OutboxService.enqueue(d1, { dedupeKey: 'second', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'second' } });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 429 }));
+  const read = id => d1.sqlite.prepare('SELECT status, attempts, next_attempt_at FROM outbox WHERE id = ?').get(id);
+  await OutboxService.processCustomerIds(d1, env, waId, [first.id, second.id]);
+  assert.deepEqual({ ...read(first.id) }, { status: 'failed', attempts: 1, next_attempt_at: now + 30 });
+  assert.equal(read(second.id).status, 'pending');
+  assert.equal((await OutboxService.processById(d1, env, first.id)).reason, 'not_due');
+  await OutboxService.processPending(d1, env);
+  assert.equal(fetch.mock.callCount(), 1, 'later customer replies must not overtake a backing-off row');
+  clock += 30_000;
+  await OutboxService.processPending(d1, env);
+  assert.deepEqual({ ...read(first.id) }, { status: 'failed', attempts: 2, next_attempt_at: now + 90 });
+  clock += 60_000;
+  fetch.mock.mockImplementation(async (_url, init) => {
+    const { externalId } = JSON.parse(init.body);
+    return externalId === first.id ? Response.json({}, { status: 400 }) : Response.json({ id: 'yes' });
+  });
+  await OutboxService.processPending(d1, env);
+  assert.equal(read(first.id).status, 'failed');
+  assert.equal(read(first.id).attempts, 3);
+  assert.equal(read(second.id).status, 'sent');
+  const terminal = await OutboxService.enqueue(d1, { dedupeKey: 'terminal', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'terminal' } });
+  fetch.mock.mockImplementation(async () => Response.json({}, { status: 400 }));
+  await OutboxService.processById(d1, env, terminal.id);
+  assert.equal(read(terminal.id).attempts, 3, 'first 4xx is immediately terminal');
+  const calls = fetch.mock.callCount();
+  await OutboxService.processPending(d1, env);
+  await OutboxService.processById(d1, env, terminal.id);
+  assert.equal(fetch.mock.callCount(), calls);
+
+  d1.sqlite.prepare(`INSERT INTO outbox (id, dedupe_key, customer_wa_id, message_type, payload_json, status, attempts, error_message, next_attempt_at, created_at, updated_at)
+    VALUES ('legacy-400', 'legacy-400', ?, 'text', ?, 'failed', 1, 'HTTP 400: bad payload', 0, ?, ?)`).run(
+    waId, JSON.stringify({ to: waId, type: 'text', text: 'legacy' }), now - 200, now - 200
+  );
+  const afterLegacy = await OutboxService.enqueue(d1, { dedupeKey: 'after-legacy', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'after legacy' } });
+  d1.sqlite.prepare("UPDATE outbox SET created_at = ? WHERE id = ?").run(now - 100, afterLegacy.id);
+  fetch.mock.mockImplementation(async (_url, init) => {
+    assert.equal(JSON.parse(init.body).externalId, afterLegacy.id);
+    return Response.json({ id: 'ok-after-legacy' });
+  });
+  assert.equal((await OutboxService.processPending(d1, env)).sent, 1);
+  assert.equal((await OutboxService.processById(d1, env, 'legacy-400')).reason, 'terminal');
+  assert.equal(read(afterLegacy.id).status, 'sent');
+
+  d1.sqlite.prepare("UPDATE outbox SET attempts = 1 WHERE id = 'legacy-400'").run();
+  d1.sqlite.exec(fs.readFileSync(path.resolve('migrations/0007_outbox_terminal_failed.sql'), 'utf8'));
+  assert.equal(read('legacy-400').attempts, 3);
+});
+
+test('outbox 429 Retry-After schedules a DO alarm flush without waiting for cron', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  let clock = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => clock);
+  const now = Math.floor(clock / 1000);
+  const waId = '919876543256';
+  d1.sqlite.prepare(`INSERT INTO customers (id, wa_id, phone_number, last_inbound_at, csw_expires_at, created_at, updated_at)
+    VALUES ('retry-after-customer', ?, ?, ?, ?, ?, ?)`).run(waId, waId, now, now + 3600, now, now);
+  d1.sqlite.prepare(`INSERT INTO messages (id, customer_wa_id, direction, type, body, status, created_at)
+    VALUES ('retry-after-msg', ?, 'inbound', 'text', 'Hello!', 'received', ?)`).run(waId, now);
+  const env = {
+    DB: d1, AUTH_SECRET: 'test-only', YCLOUD_WHATSAPP_FROM: '+919100000000',
+    AI: { run: async () => ({ response: JSON.stringify({ intent: 'other', items: [], replyText: 'Good to hear from you!' }) }) }
+  };
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    new Response('{}', { status: 429, headers: { 'Retry-After': '12' } }));
+  const storage = createMockDOStorage();
+  const instance = new CustomerOrdersDO({ storage }, env);
+  await instance.handleIncomingMessage('retry-after-msg', now, waId);
+  clock += 1500;
+  await storage.setAlarm(null);
+  await instance.alarm();
+  assert.equal(fetch.mock.callCount(), 1);
+  const retryAt = (Math.floor(clock / 1000) + 12) * 1000;
+  assert.equal(await storage.getAlarm(), retryAt);
+  assert.equal(d1.sqlite.prepare('SELECT status, next_attempt_at FROM outbox').get().next_attempt_at, Math.floor(clock / 1000) + 12);
+  clock = retryAt;
+  await storage.setAlarm(null);
+  fetch.mock.mockImplementation(async () => Response.json({ id: 'flushed-by-do' }));
+  await instance.alarm();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(d1.sqlite.prepare('SELECT status FROM outbox').get().status, 'sent');
+  assert.equal(await storage.getAlarm(), null);
+
+  const retryAfterRow = await OutboxService.enqueue(d1, { dedupeKey: 'header-date', customerWaId: waId,
+    payload: { to: waId, type: 'text', text: 'date header' } });
+  const httpDate = new Date(clock + 45_000).toUTCString();
+  fetch.mock.mockImplementation(async () => new Response('{}', { status: 429, headers: { 'Retry-After': httpDate } }));
+  await OutboxService.processById(d1, env, retryAfterRow.id);
+  assert.equal(d1.sqlite.prepare('SELECT next_attempt_at FROM outbox WHERE id = ?').get(retryAfterRow.id).next_attempt_at,
+    Math.floor(clock / 1000) + 45);
+  const waId2 = '919876543257';
+  d1.sqlite.prepare(`INSERT INTO customers (id, wa_id, phone_number, last_inbound_at, csw_expires_at, created_at, updated_at)
+    VALUES ('retry-after-customer-2', ?, ?, ?, ?, ?, ?)`).run(waId2, waId2, now, now + 3600, now, now);
+  const clampedRow = await OutboxService.enqueue(d1, { dedupeKey: 'header-clamp', customerWaId: waId2,
+    payload: { to: waId2, type: 'text', text: 'clamp header' } });
+  fetch.mock.mockImplementation(async () => new Response('{}', { status: 503, headers: { 'Retry-After': '9999' } }));
+  await OutboxService.processById(d1, env, clampedRow.id);
+  assert.equal(d1.sqlite.prepare('SELECT next_attempt_at FROM outbox WHERE id = ?').get(clampedRow.id).next_attempt_at,
+    Math.floor(clock / 1000) + 300);
+});
+
+test('DO stage telemetry measures AI and immediate dispatch without writing an event row', async t => {
+  const d1 = createRealD1();
+  t.after(() => d1.sqlite.close());
+  for (const migration of ['0004_ai_providers.sql', '0005_ai_provider_health.sql']) {
+    d1.sqlite.exec(fs.readFileSync(path.resolve('migrations', migration), 'utf8'));
+  }
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const telemetry = t.mock.method(console, 'info', () => {});
+  const waId = '919876543255';
+  const seconds = Math.floor(now / 1000);
+  d1.sqlite.prepare(`INSERT INTO customers (id, wa_id, phone_number, last_inbound_at, csw_expires_at, created_at, updated_at)
+    VALUES ('timing-customer', ?, ?, ?, ?, ?, ?)`).run(waId, waId, seconds, seconds + 3600, seconds, seconds);
+  d1.sqlite.prepare(`INSERT INTO messages (id, customer_wa_id, direction, type, body, status, created_at)
+    VALUES ('timing-message', ?, 'inbound', 'text', 'Send 2 Triphala Churna', 'received', ?)`).run(waId, seconds);
+  const outbound = t.mock.method(globalThis, 'fetch', async () => {
+    now += 23;
+    return Response.json({ id: 'timing-outbound' });
+  });
+  const storage = createMockDOStorage();
+  const instance = new CustomerOrdersDO({ storage }, {
+    DB: d1, AUTH_SECRET: 'test-only', YCLOUD_WHATSAPP_FROM: '+919100000000',
+    AI: { run: async () => {
+      now += 37;
+      return { response: JSON.stringify({
+        intent: 'order', items: [{ rawName: 'Triphala Churna', quantity: 2, estimatedUnitPricePaise: 12000,
+          sourceMessageIds: ['timing-message'] }], replyText: 'Thanks for reaching out.'
+      }) };
+    } }
+  });
+  await instance.handleIncomingMessage('timing-message', seconds, waId);
+  now += 1500;
+  await storage.setAlarm(null);
+  await instance.alarm();
+  assert.equal(outbound.mock.callCount(), 1);
+  assert.equal(telemetry.mock.callCount(), 1);
+  const log = JSON.parse(telemetry.mock.calls[0].arguments[0]);
+  assert.equal(log.status, 'placed');
+  assert.equal(log.doWaitMs, 1500);
+  assert.equal(log.mediaWaitMs, 0);
+  assert.equal(log.d1ReadMs, 0);
+  assert.equal(log.aiMs, 37);
+  assert.equal(log.outboxDispatchMs, 23);
+  assert.equal(log.totalMs, 1560);
+  assert.deepEqual(d1.sqlite.prepare('SELECT event_type FROM admin_events').all().map(row => row.event_type), ['order.placed']);
 });
 
 test('Real D1 Integration: Two-batch clarification followup resolves existing order to placed with same ID', async () => {

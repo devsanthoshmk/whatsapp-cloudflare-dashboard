@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AIGatewayService } from '../src/services/ai-gateway.ts';
 import { ExtractedItemSchema } from '../src/contracts/order.ts';
 const DB = { prepare: () => ({ first: async () => null }) };
+const env = { DB, AI_GATEWAY_API_KEY: 'test-key', AI_GATEWAY_BASE_URL: 'https://pack-test.trycloudflare.com' };
 
 test('pack metadata is retained and legacy items remain valid', () => {
   const item = { rawName: 'Narai', quantity: 1, unit: 'bottle', packSize: { value: 500, unit: 'ml' }, priceBasis: 'bottle', estimatedUnitPricePaise: 30000 };
@@ -48,7 +49,7 @@ test('real adapter requests pack-aware contract and preserves mocked model outpu
         }
         return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({ intent: 'order', items: [item] }) }] } }] });
       };
-      const result = await AIGatewayService.extract({ DB, AI_GATEWAY_API_KEY: 'test-key' }, { customerWaId: 'test', messages: [{ id: 'm1', body: 'Now I need Rathakkuraivu, Narai half litre', direction: 'inbound' }] });
+      const result = await AIGatewayService.extract(env, { customerWaId: 'test', messages: [{ id: 'm1', body: 'Now I need Rathakkuraivu, Narai half litre', direction: 'inbound' }] });
       assert.equal(result.requiresManualReview, undefined);
       assert.deepEqual(result.items[0], { ...item, sourceMessageIds: [] });
     }
@@ -62,7 +63,7 @@ test('real adapter routes malformed pack or quantity model output to manual revi
   try {
     for (const invalid of [{ quantity: 0.5 }, { quantity: 10001 }, { packSize: { value: 500, unit: 'cc' } }, { packSize: { value: -500, unit: 'ml' } }]) {
       globalThis.fetch = async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ intent: 'order', items: [{ rawName: 'Narai', ...invalid }] }) }] } }] });
-      const result = await AIGatewayService.extract({ DB, AI_GATEWAY_API_KEY: 'test-key' }, { customerWaId: 'test', messages: [] });
+      const result = await AIGatewayService.extract(env, { customerWaId: 'test', messages: [] });
       assert.equal(result.requiresManualReview, true);
       assert.deepEqual(result.items, []);
       assert.equal(result.issues[0], 'INVALID_OUTPUT');

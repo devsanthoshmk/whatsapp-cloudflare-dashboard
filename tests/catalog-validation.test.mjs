@@ -5,18 +5,18 @@ import { CatalogValidationService } from '../src/services/catalog-validation.ts'
 // Mock D1Database for catalog queries
 function createMockDb(catalogRows) {
   return {
-    async batch() {},
+    async batch(statements) { return Promise.all(statements.map(statement => statement.run())); },
     prepare(query) {
       return {
         bind(...params) {
           return {
             async first() {
               const q = query.toLowerCase();
-              if (q.includes('select * from product_catalog where lower(sku) = lower(?1)')) {
+              if (q.includes('select * from product_catalog where sku = ?1 collate nocase')) {
                 const sku = params[0].toLowerCase();
                 return catalogRows.find(r => r.sku.toLowerCase() === sku && r.is_active === 1) || null;
               }
-              if (q.includes('select * from product_catalog where (lower(name) = lower(?1) or lower(classical_name) = lower(?1))')) {
+              if (q.includes('select * from product_catalog where (name = ?1 collate nocase or classical_name = ?1 collate nocase)')) {
                 const term = params[0].toLowerCase();
                 return catalogRows.find(r => (r.name.toLowerCase() === term || (r.classical_name && r.classical_name.toLowerCase() === term)) && r.is_active === 1) || null;
               }
@@ -33,9 +33,10 @@ function createMockDb(catalogRows) {
             },
             async run() {
               return { meta: { changes: 1 } };
-            }
+            },
           };
-        }
+        },
+        async first() { return { cnt: catalogRows.length }; }
       };
     }
   };

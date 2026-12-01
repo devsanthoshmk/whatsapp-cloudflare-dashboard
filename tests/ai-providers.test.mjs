@@ -7,16 +7,113 @@ import { encryptProviderKey, decryptProviderKey } from '../src/services/provider
 import { AIGatewayService } from '../src/services/ai-gateway.ts';
 import { isAdminOperation } from '../src/services/api-security.ts';
 import { invokeProvider } from '../src/services/provider-adapters.ts';
+import { testAIProvider } from '../src/handlers/provider-api.ts';
 
-function setup() {
+function setup(withHealth = false) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../migrations/0004_ai_providers.sql', import.meta.url), 'utf8'));
+  if (withHealth) sqlite.exec(readFileSync(new URL('../migrations/0005_ai_provider_health.sql', import.meta.url), 'utf8'));
   const prepared = (sql, args = []) => ({ bind: (...values) => prepared(sql, values), first: async () => sqlite.prepare(sql).get(...args) || null, run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } }) });
-  return { sqlite, env: { DB: { prepare: prepared }, AUTH_SECRET: 'test encryption purpose secret', AI_GATEWAY_API_KEY: 'env-key', AI: { run: async () => { throw new Error('Mock binding not configured for inference'); } } } };
+  return { sqlite, env: { DB: { prepare: prepared }, AUTH_SECRET: 'test encryption purpose secret',
+    AI_GATEWAY_API_KEY: 'env-key', AI_GATEWAY_BASE_URL: 'https://provider-test.trycloudflare.com',
+    AI: { run: async () => { throw new Error('Mock binding not configured for inference'); } } } };
 }
 const writable = p => ({ id: p.id, label: p.label, type: p.type, model: p.model, baseUrl: p.baseUrl, enabled: p.enabled });
 const input = { customerWaId: 'synthetic', messages: [{ id: 'm1', direction: 'inbound', body: 'I need one half litre Narai bottle' }] };
 const order = { intent: 'order', items: [{ rawName: 'Narai', quantity: 1, unit: 'bottle', packSize: { value: 500, unit: 'ml' }, priceBasis: 'bottle', estimatedUnitPricePaise: 30000, sourceMessageIds: ['m1'] }], issues: [] };
+const nativeOrder = () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(order) }] } }] });
+
+test('no gateway URL goes directly to Workers AI even with a stale revision-zero settings snapshot', async t => {
+  const { env, sqlite } = setup(true);
+  t.after(() => sqlite.close());
+  env.AI = { run: async () => ({ response: JSON.stringify(order) }) };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected external call'); });
+  await AIGatewayService.testProvider(env, 'fallback');
+  delete env.AI_GATEWAY_BASE_URL;
+  assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('tunnel failures persist the normalized URL hash; URL changes and a passing manual test restore access', async t => {
+  for (const [code, fail] of [
+    ['HTTP_530', async () => new Response('', { status: 530 })],
+    ['HTTP_502', async () => new Response('', { status: 502 })],
+    ['CONNECT_ERROR', async () => { throw new TypeError('failed to connect'); }],
+    ['TIMEOUT', async (_url, init) => new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason));
+    })]
+  ]) {
+    await t.test(code, async t => {
+      const { env, sqlite } = setup(true);
+      t.after(() => sqlite.close());
+      env.AI = { run: async () => ({ response: JSON.stringify(order) }) };
+      let fetched;
+      const started = new Promise(resolve => { fetched = resolve; });
+      const fetch = t.mock.method(globalThis, 'fetch', async (...args) => {
+        fetched();
+        return fail(...args);
+      });
+      if (code === 'TIMEOUT') t.mock.timers.enable({ apis: ['setTimeout'] });
+      const first = AIGatewayService.extract(env, input);
+      if (code === 'TIMEOUT') {
+        await started;
+        t.mock.timers.tick(6999);
+        assert.equal(sqlite.prepare('SELECT count(*) AS n FROM ai_provider_health').get().n, 0);
+        t.mock.timers.tick(1);
+      }
+      assert.equal((await first).intent, 'order');
+      const health = sqlite.prepare('SELECT * FROM ai_provider_health').get();
+      const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(env.AI_GATEWAY_BASE_URL));
+      assert.equal(health.url_hash, Buffer.from(hash).toString('hex'));
+      assert.equal(health.status, 'dead_until_changed');
+      assert.equal(health.failure_code, code);
+
+      env.AI_GATEWAY_BASE_URL += '/';
+      // No timer advancement or tunnel call is needed for the unchanged URL.
+      assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+      assert.equal(fetch.mock.callCount(), 1);
+      fetch.mock.mockImplementation(nativeOrder);
+      env.AI_GATEWAY_BASE_URL = 'https://different.trycloudflare.com';
+      assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+      assert.equal(fetch.mock.callCount(), 2);
+
+      env.AI_GATEWAY_BASE_URL = 'https://provider-test.trycloudflare.com';
+      const context = { env, req: { param: () => 'primary' }, json: value => value };
+      fetch.mock.mockImplementation(async () => new Response('', { status: 502 }));
+      assert.equal((await testAIProvider(context)).code, 'HTTP_502');
+      assert.equal(fetch.mock.callCount(), 3);
+      assert.equal(sqlite.prepare('SELECT failure_code FROM ai_provider_health').get().failure_code, 'HTTP_502');
+      fetch.mock.mockImplementation(nativeOrder);
+      assert.equal((await testAIProvider(context)).status, 'healthy');
+      assert.equal(sqlite.prepare('SELECT count(*) AS n FROM ai_provider_health').get().n, 0);
+      assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+      assert.equal(fetch.mock.callCount(), 5);
+    });
+  }
+});
+
+test('malformed provider JSON does not trip the breaker; static 5xx opens only a cooldown', async t => {
+  const { env, sqlite } = setup(true);
+  t.after(() => sqlite.close());
+  env.AI_GATEWAY_BASE_URL = 'https://api.openai.com';
+  env.AI = { run: async () => ({ response: JSON.stringify(order) }) };
+  const provider = (await loadProviders(env)).providers[0];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('not json'));
+  await assert.rejects(invokeProvider(env, provider, { systemPrompt: '', userParts: [] }, 100), { code: 'INVALID_RESPONSE' });
+  assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM ai_provider_health').get().n, 0);
+  fetch.mock.mockImplementation(async () => new Response('', { status: 503 }));
+  await AIGatewayService.extract(env, input);
+  const health = sqlite.prepare('SELECT status, open_until, updated_at FROM ai_provider_health').get();
+  assert.equal(health.status, 'cooldown');
+  assert.equal(health.open_until - health.updated_at, 60);
+  await AIGatewayService.extract(env, input);
+  assert.equal(fetch.mock.callCount(), 3);
+  sqlite.exec('UPDATE ai_provider_health SET open_until = 0');
+  fetch.mock.mockImplementation(nativeOrder);
+  assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+  assert.equal(fetch.mock.callCount(), 4);
+});
 
 test('AES-GCM encryption is randomized, authenticated, purpose-key protected', async () => {
   const a = await encryptProviderKey('private-key', 'secret');
@@ -211,4 +308,22 @@ test('Gemma complete-looking JSON with length finish reason is rejected, allowin
   assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
   assert.equal(calls, 2);
   sqlite.close();
+});
+
+test('versioned gateway URLs share one breaker identity and retain revision-zero test results', async t => {
+  const { env, sqlite } = setup(true);
+  t.after(() => sqlite.close());
+  env.AI = { run: async () => ({ response: JSON.stringify(order) }) };
+  env.AI_GATEWAY_BASE_URL = 'https://shared-tunnel.trycloudflare.com/v1';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 530 }));
+  assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+  env.AI_GATEWAY_BASE_URL = 'https://shared-tunnel.trycloudflare.com';
+  assert.equal((await AIGatewayService.extract(env, input)).intent, 'order');
+  assert.equal(fetch.mock.callCount(), 1);
+  fetch.mock.mockImplementation(nativeOrder);
+  assert.equal((await testAIProvider({ env, req: { param: () => 'primary' }, json: value => value })).status, 'healthy');
+  env.AI_GATEWAY_BASE_URL = 'https://shared-tunnel.trycloudflare.com/v1beta';
+  const reloaded = await loadProviders(env);
+  assert.equal(reloaded.revision, 0);
+  assert.equal(reloaded.providers[0].lastTest.status, 'healthy');
 });

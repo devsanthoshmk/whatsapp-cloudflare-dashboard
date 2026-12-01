@@ -5,8 +5,18 @@ import { MediaExtractorService } from './media-extractor.ts';
 import { resolveMediaUrl } from '../handlers/api.ts';
 import { ensureDatabaseAndCatalog } from './catalog-seed.ts';
 import { MenuActionSchema } from '../contracts/order.ts';
-import { buildProductMenu, PRODUCT_MENU_DEFINITION, PRODUCT_MENU_TOOL } from './product-menu.ts';
+import { addMenuIntro, buildProductMenu, PRODUCT_MENU_DEFINITION, PRODUCT_MENU_TOOL } from './product-menu.ts';
 import { OutboxService } from './outbox.ts';
+import { safeReplyText } from './customer-reply.ts';
+
+function storedInvoiceCopy(status: string, text: string | null) {
+  if (!text || status !== 'draft') return text;
+  // Older drafts can have the confirmed formatter's labels cached.
+  return text
+    .replace('DEMO ORDER CONFIRMED', 'DEMO INVOICE DRAFT')
+    .replace('*Status:* Placed (Demo — No payment required)', '*Status:* Draft (No order placed)')
+    .replace('\n_This order is processed for demonstration purposes. No payment required._', '');
+}
 
 /**
  * Registry of all available AI tools with standard OpenAPI / JSON Schema declarations.
@@ -225,7 +235,7 @@ export class AIToolRegistry {
       switch (toolName) {
         case PRODUCT_MENU_TOOL: {
           const action = MenuActionSchema.safeParse(args || {});
-          const { customer_wa_id, enqueue } = args || {};
+          const { customer_wa_id, enqueue, replyText } = args || {};
           if (!action.success || (enqueue !== undefined && typeof enqueue !== 'boolean') ||
               (customer_wa_id !== undefined && (typeof customer_wa_id !== 'string' || !/^\+?[1-9]\d{6,14}$/.test(customer_wa_id))) ||
               (enqueue && !customer_wa_id)) {
@@ -234,7 +244,8 @@ export class AIToolRegistry {
             }, timestamp };
           }
           const to = customer_wa_id?.replace(/^\+/, '');
-          const messages = (await buildProductMenu(env.DB, action.data)).map(interactive => ({
+          const intro = typeof replyText === 'string' ? safeReplyText(replyText, 'menu') : undefined;
+          const messages = addMenuIntro(await buildProductMenu(env.DB, action.data), intro).map(interactive => ({
             ...(to ? { to } : {}), type: 'interactive' as const, interactive
           }));
           const outboxIds: string[] = [];
@@ -717,6 +728,7 @@ export class AIToolRegistry {
 
           const formatted = results.map(row => ({
             ...row,
+            formatted_wa_message: storedInvoiceCopy(row.status, row.formatted_wa_message),
             items: row.items_json ? JSON.parse(row.items_json) : [],
             tax_breakdown: row.tax_breakdown_json ? JSON.parse(row.tax_breakdown_json) : null
           }));
@@ -747,11 +759,12 @@ export class AIToolRegistry {
             return { tool: toolName, success: false, error: { code: 'NOT_FOUND', message: `Invoice '${invoice_id}' not found` }, timestamp };
           }
 
-          let messageText = bill.formatted_wa_message;
+          let messageText = storedInvoiceCopy(bill.status, bill.formatted_wa_message);
           if (!messageText) {
             const items = bill.items_json ? JSON.parse(bill.items_json) : [];
             const calculation = BillingEngine.calculateInvoice({ items });
-            messageText = BillingEngine.formatWhatsAppInvoice(bill.invoice_number, bill.customer_wa_id, calculation);
+            messageText = BillingEngine.formatWhatsAppInvoice(bill.invoice_number, bill.customer_wa_id, calculation,
+              null, null, bill.status === 'placed' ? 'placed' : 'draft');
           }
 
           return {

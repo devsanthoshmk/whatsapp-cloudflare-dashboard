@@ -113,9 +113,7 @@ function createMockE2EDb() {
       return createStatement(sql);
     },
     async batch(stmts) {
-      for (const s of stmts) {
-        await s.run();
-      }
+      return Promise.all(stmts.map(statement => statement.run()));
     },
     _store: store
   };

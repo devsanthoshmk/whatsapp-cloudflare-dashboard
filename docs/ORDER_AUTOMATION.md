@@ -18,7 +18,7 @@ This document describes the end-to-end automated WhatsApp ordering pipeline impl
                  │
                  ▼
       [CustomerOrdersDO]
-         Debounce Alarm (~8s inactivity, 20s max cap)
+         Debounce Alarm (interactive immediately; text 1.5s inactivity, 4.5s cap)
                  │
                  ▼ (Alarm Fires)
          Freeze Batch -> Claim automation_job
@@ -53,27 +53,30 @@ This document describes the end-to-end automated WhatsApp ordering pipeline impl
   - Inbound work marker recorded in `inbound_markers`.
 - **Durable Object Debouncing**:
   - Bound to `CUSTOMER_ORDERS_DO` keyed by `customerWaId`.
-  - First message triggers timer for ~8 seconds from arrival, capped at 20 seconds maximum.
-  - Additional messages arriving within debounce reset the alarm, up to the 20-second hard cap.
-   - On alarm, the batch is frozen and an automation job is claimed. A concurrent acknowledgement deadline is measured 15 seconds from the first received message (including debounce). Fast final replies suppress the acknowledgement entirely; slow processing sends it at most once via durable outbox deduplication. Retry deadlines begin when the retry is queued.
-   - In-flight acknowledgements finish before final reply dispatch. Once a final outcome is ready, still-unsent pending/failed acknowledgements are cancelled so the background sender cannot send a stale processing notice afterward. Paused automation suppresses acknowledgements.
+  - Button and list replies schedule an immediate alarm. Text waits for 1.5 seconds of inactivity, capped at 4.5 seconds from first receipt.
+  - If a batch is waiting for media, the webhook wakes it after persisting the download result. A five-second poll covers missed notifications.
+  - On alarm, the batch is frozen and an automation job is claimed. The acknowledgement deadline is 15 seconds from first receipt (including debounce), or from when a retry is queued. Fast final replies suppress acknowledgements; slow processing sends one at most via durable outbox deduplication.
+  - Final replies wait at most 250 ms for an ACK already in flight. Pending or failed acknowledgements are cancelled when the final outcome commits. Paused automation suppresses acknowledgements.
 
 ---
 
 ## 3. Server-Side AI Gateway Integration
 
 - **Endpoint**:
-  - Base URL: `AI_GATEWAY_BASE_URL` (default `https://prostores-employed-plumbing-pants.trycloudflare.com`)
+  - Optional base URL: `AI_GATEWAY_BASE_URL`. When no external gateway is configured in the environment or D1, the default chain uses Workers AI immediately.
   - Route: `POST /v1beta/models/${model}:generateContent`
   - Model: `AI_GATEWAY_MODEL` (default `gemini-3.8-flash-low`)
+- **Failover**: Dead tunnels are skipped for the failed URL. A new URL or a passing manual provider test restores access; static endpoints use a 60-second cooldown for timeouts and 5xx errors. Text attempts are limited to 7 seconds for the first provider and 8 seconds for later providers; images and PDFs get 20–25 seconds per attempt.
 - **Capabilities Verified**:
   - Text intent and line item extraction.
   - Multimodal image OCR via `inlineData` (base64 `image/jpeg` or `image/png`).
   - Scanned and native PDF documents via `inlineData` (`application/pdf`).
+- **Single-pass replies**: Each provider attempt returns intent, extracted items, menu selection, symptom detection, and short reply copy together. The server renders catalog facts and interactive IDs after inference; a menu tool call also completes the provider turn. The prompt includes bounded recent history, applicable draft slots, a small catalog preview, and the customer’s name when known.
 - **Response Sanitization**:
   - Filters out internal reasoning parts where `thought: true`.
   - Robustly strips leading ````json` and trailing ```` markdown fences.
   - Strict runtime validation via Zod `ExtractionResultSchema`.
+  - Symptom replies retain only safe empathy and a clinician referral. Model prose is filtered before rendering; draft facts, commercial details, and placement are decided separately by the server.
 
 ---
 
@@ -121,6 +124,8 @@ This document describes the end-to-end automated WhatsApp ordering pipeline impl
 
 - **Deduplication**: Outbox records use unique `dedupe_key` to prevent duplicate sends.
 - **Correlation**: `externalId` is set to `outbox.id` so provider status callbacks reconcile directly with outbox rows.
+- **Dispatch**: Customer Durable Objects send newly committed replies directly in customer order; cron handles remaining work. HTTP 429 retries back off exponentially, and other 4xx responses are terminal.
+- **Latency telemetry**: A structured `order_stage_latency` log records `doWaitMs`, `mediaWaitMs`, `d1ReadMs`, `aiMs`, `outboxDispatchMs`, and `totalMs` after terminal processing and immediate dispatch, without an additional D1 write.
 - **Uncertainty Handling**: Provider timeouts or 5xx server errors transition outbox status to `uncertain` rather than blindly re-sending.
 - **Mock Mode**: Only explicit `MOCK_OUTBOUND=true` simulates sends with persistent mock indicators and synthetic provider IDs. Missing live credentials fail visibly rather than silently simulating success.
 - **Live Sender**: `YCLOUD_WHATSAPP_FROM` must be the connected E.164 phone number; `PHONE_NUMBER_ID` is a different Meta resource identifier.
@@ -150,6 +155,9 @@ API CORS and cookie-write Origin checks use exact configured origins. Login atte
 1. `migrations/0001_initial_schema.sql`: Base tables (`customers`, `messages`, `usage_counters`, `r2_usage`, `waitlist`).
 2. `migrations/0002_ai_billing_and_vector_rag.sql`: Product catalog, legacy billing records, chat embeddings.
 3. `migrations/0003_order_automation.sql`: Order automation (`orders`, `order_items`, `order_messages`, `automation_jobs`, `outbox`, `private_bills`, `admin_events`, `automation_config`, `inbound_markers`).
+4. `migrations/0004_ai_providers.sql`: Saved AI provider settings.
+5. `migrations/0005_ai_provider_health.sql`: URL-scoped provider breaker state.
+6. `migrations/0006_catalog_lookup_indexes.sql`: Case-insensitive catalog lookup indexes.
 
 ## 9. Live activation checklist
 

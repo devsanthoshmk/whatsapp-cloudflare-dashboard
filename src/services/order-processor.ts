@@ -1,13 +1,26 @@
 import type { Env, Message } from '../types.ts';
-import { AIGatewayService } from './ai-gateway.ts';
+import { AIGatewayService, type BoundedExtractionInput, type MissingDraftSlot } from './ai-gateway.ts';
 import { CatalogValidationService } from './catalog-validation.ts';
 import { BillingEngine } from './billing.ts';
 import type { OutboxMessagePayload, WhatsAppInteractive } from './outbox.ts';
 import type { ExtractedItem, ValidatedOrderItem } from '../contracts/order.ts';
-import { buildProductMenu, classifyConversationalBatch, conversationalCard, hasOrderQuantity, isPureSymptomName, isQuantityAnswer, normalizeOrderText, orderQuantitiesInReply, productMenuShortcuts, splitOrderNegationClauses } from './product-menu.ts';
+import { addMenuIntro, buildProductMenu, classifyConversationalBatch, conversationalCard, hasOrderQuantity, isPureSymptomName, isQuantityAnswer, normalizeOrderText, orderQuantitiesInReply, productMenuShortcuts, splitOrderNegationClauses } from './product-menu.ts';
+import { hasReliefCue, safeReplyText, symptomReplyText, type ReplyOutcome } from './customer-reply.ts';
+import { measureStage, type StageLatency } from './stage-latency.ts';
 
-type BatchOutcome = { success: boolean; orderId?: string; status: string; error?: string };
-type ClarificationDraft = { id: string; batch_key: string; revision: number; notes: string | null; updated_at: number };
+export type BatchOutcome = { success: boolean; orderId?: string; status: string; error?: string; outboxIds?: string[] };
+type ClarificationDraft = { id: string; batch_key: string; revision: number; notes: string | null; updated_at: number; missing_slots?: string };
+
+function draftSlots(questions: string[]): MissingDraftSlot[] {
+  return questions.map(question => {
+    const product = question.match(/"([^"]+)"/)?.[1];
+    const field = /(?:product name|exact name|could not (?:identify|be recognised))/i.test(question) ? 'product'
+      : /\b(?:price|paise|mrp)\b/i.test(question) ? 'price'
+      : /\b(?:quantity|how many|pack size|unit)\b/i.test(question) ? 'quantity'
+      : /\b(?:form|strength)\b/i.test(question) ? 'variant' : 'confirmation';
+    return { field, ...(product ? { product } : {}), question };
+  });
+}
 
 const GENERIC_PRODUCT_WORDS = /^(?:product|unknown|unreadable|item|please|order|send|want|need|buy|give|something|anything|pack|bottle|classical|classic)s?$/i;
 const PLACEHOLDER_ITEM_NAME = /^(?:unknown(?:\s+(?:product|item))?|unreadable(?:\s+(?:product|item))?|unidentified(?:\s+(?:product|item))?|clarification\s+needed|illegible(?:\s+(?:product|item))?)$/i;
@@ -356,37 +369,45 @@ export class OrderProcessor {
     batchKey: string,
     customerWaId: string,
     messageIds: string[],
-    existingOrderId?: string
+    existingOrderId?: string,
+    stages?: StageLatency
   ): Promise<BatchOutcome> {
     const now = Math.floor(Date.now() / 1000);
     const terminalId = `evt_batch_terminal_${batchKey}`;
     let resumedDraftId: string | undefined;
     let expectedDraftUpdatedAt = 0;
+    const replyIds = new Map<D1PreparedStatement, string>();
     const readTerminal = async (): Promise<BatchOutcome | undefined> => {
-      const row = await db.prepare('SELECT details_json FROM admin_events WHERE cursor_id = ?1')
-        .bind(terminalId).first<{ details_json: string }>();
+      const row = await measureStage(stages, 'd1ReadMs', () => db.prepare('SELECT details_json FROM admin_events WHERE cursor_id = ?1')
+        .bind(terminalId).first<{ details_json: string }>());
       if (!row) return;
-      const { terminalStatus, orderId } = JSON.parse(row.details_json);
-      return { success: true, status: terminalStatus, ...(orderId ? { orderId } : {}) };
+      const { terminalStatus, orderId, outboxIds } = JSON.parse(row.details_json);
+      return { success: true, status: terminalStatus, ...(outboxIds?.length ? { outboxIds } : {}), ...(orderId ? { orderId } : {}) };
     };
     const commitTerminal = async (
       status: string, orderId: string | undefined, eventType: string, statements: D1PreparedStatement[],
       details: Record<string, unknown> = {}
     ): Promise<BatchOutcome> => {
       try {
-        await db.batch([
+        const committed = await db.batch([
           db.prepare(`
             INSERT INTO admin_events (cursor_id, event_type, entity_type, entity_id, customer_wa_id, details_json, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
           `).bind(terminalId, eventType, eventType.startsWith('order.') ? 'order' : 'batch',
             eventType.startsWith('order.') && orderId ? orderId : batchKey, customerWaId,
-            JSON.stringify({ ...details, terminalStatus: status, orderId: orderId ?? null }), now),
+            JSON.stringify({ ...details, terminalStatus: status, orderId: orderId ?? null,
+              outboxIds: statements.flatMap(statement => replyIds.get(statement) ?? []) }), now),
           ...statements,
           db.prepare(`
             UPDATE outbox SET status = 'cancelled', error_message = 'ACK_SUPPRESSED_FINAL_READY', updated_at = ?1
             WHERE dedupe_key = ?2 AND status IN ('pending', 'failed')
           `).bind(now, `${existingOrderId ? 'out_ack_retry_' : 'out_ack_'}${batchKey}`)
         ]);
+        const outboxIds = statements.flatMap((statement, index) => {
+          const id = replyIds.get(statement);
+          return id && committed[index + 1]?.meta?.changes ? [id] : [];
+        });
+        return { success: true, status, ...(outboxIds.length ? { outboxIds } : {}), ...(orderId ? { orderId } : {}) };
       } catch (error) {
         if (/unique constraint|not null constraint|SQLITE_CONSTRAINT/i.test(String(error))) {
           const winner = await readTerminal();
@@ -420,14 +441,18 @@ export class OrderProcessor {
         }
         throw error;
       }
-      return { success: true, status, ...(orderId ? { orderId } : {}) };
     };
-    const reply = (key: string, payload: Omit<OutboxMessagePayload, 'to'>) => db.prepare(`
-      INSERT INTO outbox (id, dedupe_key, customer_wa_id, payload_json, message_type, status, attempts, next_attempt_at, created_at, updated_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6)
-      ON CONFLICT(dedupe_key) DO NOTHING
-    `).bind(`out_${crypto.randomUUID()}`, key, customerWaId,
-      JSON.stringify({ ...payload, to: customerWaId, ...(existingOrderId ? { orderId: existingOrderId } : {}) }), payload.type, now);
+    const reply = (key: string, payload: Omit<OutboxMessagePayload, 'to'>) => {
+      const id = `out_${crypto.randomUUID()}`;
+      const statement = db.prepare(`
+        INSERT INTO outbox (id, dedupe_key, customer_wa_id, payload_json, message_type, status, attempts, next_attempt_at, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6)
+        ON CONFLICT(dedupe_key) DO NOTHING
+      `).bind(id, key, customerWaId,
+        JSON.stringify({ to: customerWaId, ...(existingOrderId ? { orderId: existingOrderId } : {}), ...payload }), payload.type, now);
+      replyIds.set(statement, id);
+      return statement;
+    };
     const sendMenu = (messages: WhatsAppInteractive[], details: Record<string, unknown> = {}) =>
       commitTerminal('menu_handled', undefined, 'customer.product_menu_queued', messages.map((interactive, index) =>
         reply(`${batchKey}_menu_${index}`, { type: 'interactive', interactive })), { ...details, messageCount: messages.length });
@@ -522,9 +547,30 @@ export class OrderProcessor {
     const publicAppUrl = parsedUrl.origin;
 
     // 3. Check if automation is globally paused
-    const pausedConfig = await db.prepare(
-      "SELECT value_json FROM automation_config WHERE key = 'automation_paused'"
-    ).first<{ value_json: string }>();
+    const placeholders = messageIds.map((_, i) => `?${i + 1}`).join(',');
+    const [pausedConfig, activeClarOrder, messageRows] = await measureStage(stages, 'd1ReadMs', () => Promise.all([
+      db.prepare("SELECT value_json FROM automation_config WHERE key = 'automation_paused'")
+        .first<{ value_json: string }>(),
+      existingOrderId ? null : db.prepare(`
+        SELECT id, batch_key, revision, notes, updated_at, (
+          SELECT json_extract(details_json, '$.missingSlots') FROM admin_events
+          WHERE entity_type = 'order' AND entity_id = orders.id
+            AND event_type = 'order.clarification_requested'
+            AND CASE WHEN json_valid(details_json) THEN
+              json_extract(details_json, '$.draftUpdatedAt') = orders.updated_at
+              AND json_extract(details_json, '$.canonicalNotes') = orders.notes
+              AND json_type(details_json, '$.missingSlots') = 'array'
+            END
+          ORDER BY id DESC LIMIT 1
+        ) AS missing_slots FROM orders
+        WHERE customer_wa_id = ?1 AND status = 'clarification_needed' ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).bind(customerWaId).first<ClarificationDraft>(),
+      messageIds.length > 15 ? null : db.prepare(`
+        SELECT * FROM messages WHERE id IN (${placeholders}) AND customer_wa_id = ?${messageIds.length + 1}
+          AND direction = 'inbound'
+        ORDER BY created_at ASC, rowid ASC
+      `).bind(...messageIds, customerWaId).all<Message>()
+    ]));
 
     if (pausedConfig) {
       try {
@@ -541,36 +587,24 @@ export class OrderProcessor {
     }
 
     // 3b. Check for one active open clarification draft for this customer to resolve follow-ups
-    let activeClarOrder: ClarificationDraft | null = null;
     let clarSourceMessages: Message[] = [];
     let verifiedItems: ValidatedOrderItem[] = [];
 
-    if (!existingOrderId) {
-      activeClarOrder = await db.prepare(
-        "SELECT id, batch_key, revision, notes, updated_at FROM orders WHERE customer_wa_id = ?1 AND status = 'clarification_needed' ORDER BY created_at DESC, rowid DESC LIMIT 1"
-      ).bind(customerWaId).first<ClarificationDraft>();
-
-      if (activeClarOrder) {
-        const stored = await db.prepare(`
+    if (activeClarOrder) {
+      const [stored, { results: clarMsgs }] = await measureStage(stages, 'd1ReadMs', () => Promise.all([
+        db.prepare(`
           SELECT sku, name, raw_input_name AS rawInputName, quantity, unit_price_paise AS unitPricePaise,
             tax_paise AS taxPaise, total_paise AS totalPaise, price_source AS priceSource,
             hsn_code AS hsnCode, gst_rate AS gstRate
           FROM order_items WHERE order_id = ?1 ORDER BY rowid
-        `).bind(activeClarOrder.id).all<ValidatedOrderItem>();
-        verifiedItems = stored.results ?? [];
-        const { results: clarMsgRows } = await db.prepare(
-          "SELECT message_id FROM order_messages WHERE order_id = ?1"
-        ).bind(activeClarOrder.id).all<{ message_id: string }>();
-
-        if (clarMsgRows && clarMsgRows.length > 0) {
-          const clarPlaceholders = clarMsgRows.map((_, i) => `?${i + 1}`).join(',');
-          const { results: clarMsgs } = await db.prepare(
-            `SELECT * FROM messages WHERE id IN (${clarPlaceholders})
-              AND customer_wa_id = ?${clarMsgRows.length + 1} AND direction = 'inbound'`
-          ).bind(...clarMsgRows.map(r => r.message_id), customerWaId).all<Message>();
-          clarSourceMessages = clarMsgs || [];
-        }
-      }
+        `).bind(activeClarOrder.id).all<ValidatedOrderItem>(),
+        db.prepare(`
+          SELECT messages.* FROM messages JOIN order_messages ON messages.id = order_messages.message_id
+          WHERE order_messages.order_id = ?1 AND messages.customer_wa_id = ?2 AND messages.direction = 'inbound'
+        `).bind(activeClarOrder.id, customerWaId).all<Message>()
+      ]));
+      verifiedItems = stored.results ?? [];
+      clarSourceMessages = clarMsgs || [];
     }
 
     // 4. Batch Bounds: limit message count
@@ -580,12 +614,7 @@ export class OrderProcessor {
     }
 
     // 5. Fetch the actual message records
-    const placeholders = messageIds.map((_, i) => `?${i + 1}`).join(',');
-    const { results: messages } = await db.prepare(
-      `SELECT * FROM messages WHERE id IN (${placeholders}) AND customer_wa_id = ?${messageIds.length + 1}
-        AND direction = 'inbound'
-        ORDER BY created_at ASC, rowid ASC`
-    ).bind(...messageIds, customerWaId).all<Message>();
+    const messages = messageRows?.results;
 
     if (!messages || messages.length === 0) {
       if (existingOrderId) {
@@ -643,12 +672,16 @@ export class OrderProcessor {
 
     // 7. Fetch bounded recent customer messages (last 6 messages outside current batch) for context
     const historyPlaceholders = messageIds.map((_, i) => `?${i + 2}`).join(',');
-    const { results: recentHistory } = await db.prepare(`
-      SELECT * FROM messages
-      WHERE customer_wa_id = ?1 AND id NOT IN (${historyPlaceholders})
-      ORDER BY created_at DESC, rowid DESC
-      LIMIT 6
-    `).bind(customerWaId, ...messageIds).all<Message>();
+    const [{ results: recentHistory }, customer] = await measureStage(stages, 'd1ReadMs', () => Promise.all([
+      db.prepare(`
+        SELECT * FROM messages
+        WHERE customer_wa_id = ?1 AND id NOT IN (${historyPlaceholders})
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 6
+      `).bind(customerWaId, ...messageIds).all<Message>(),
+      db.prepare('SELECT name FROM customers WHERE wa_id = ?1')
+        .bind(customerWaId).first<{ name: string | null }>()
+    ]));
 
     const recentContext = (recentHistory || []).reverse();
 
@@ -709,8 +742,38 @@ export class OrderProcessor {
       ? classifyConversationalBatch(messages, recentContext, Boolean(activeClarOrder))
       : { kind: 'unclassified' as const };
     const notes = activeClarOrder?.notes;
-    const draftQuestion = (notes?.startsWith('Which item would you like to cancel')
+    const legacyQuestion = (notes?.startsWith('Which item would you like to cancel')
       ? notes.split('\n\n')[1] : notes) || 'Please provide the missing product name or quantity for your earlier order.';
+    const missingSlots: MissingDraftSlot[] = activeClarOrder?.missing_slots
+      ? JSON.parse(activeClarOrder.missing_slots)
+      : activeClarOrder ? draftSlots(legacyQuestion.split(/;\s+(?=[A-Z])/).filter(Boolean)) : [];
+    const draftQuestion = missingSlots.map(slot => slot.question).join('; ') || legacyQuestion;
+    const extractionDraft = activeClarOrder ? {
+      question: draftQuestion, missingSlots,
+      verifiedItems: verifiedItems.filter(item => !isPlaceholderItemName(item.rawInputName) && !isPlaceholderItemName(item.name))
+        .map(({ name, quantity }) => ({ name, quantity })),
+      sources: clarSourceMessages
+    } : undefined;
+    let extractionWork: ReturnType<typeof AIGatewayService.extract> | undefined;
+    let modelReply: string | undefined;
+    let needsClinician = messages.some(message => hasReliefCue(message.body ?? ''));
+    const extract = async (options: Partial<BoundedExtractionInput> = {}) => {
+      const result = await (extractionWork ??= AIGatewayService.extract(env, {
+        customerWaId, customerName: customer?.name, messages, recentContext, mediaBuffers, stages,
+        ...(extractionDraft ? { draftContext: extractionDraft } : {}),
+        ...options
+      }).catch((error: unknown): Awaited<ReturnType<typeof AIGatewayService.extract>> => ({
+        intent: 'other', items: [], issues: [], requiresManualReview: true, reviewReason: String(error)
+      })));
+      modelReply = result.replyText;
+      needsClinician ||= result.symptomDetected === true;
+      return result;
+    };
+    const copyFor = (outcome: ReplyOutcome) => safeReplyText(modelReply, needsClinician ? 'symptoms' : outcome);
+    const withFacts = (facts: string, outcome: ReplyOutcome = 'clarification') => {
+      const copy = copyFor(outcome);
+      return copy ? `${copy}\n\n${facts}` : facts;
+    };
     // Capture draft updated_at BEFORE repeatDraft or AI extraction so all draft-guarded writes share the snapshot.
     expectedDraftUpdatedAt = activeClarOrder?.updated_at ?? 0;
     const orderClauses = splitOrderNegationClauses(messages);
@@ -723,7 +786,7 @@ export class OrderProcessor {
     const LEAD_IN_INTERJECTION = /^(?:(?:wait|sorry|no|actually|instead|oops|hey)[,\s]+)+/i;
     const stripNegationPrefix = (raw: string) =>
       raw.replace(LEAD_IN_INTERJECTION, '').replace(NEGATION_VERB_PREFIX, '').trim();
-    const draftQuestionsList = activeClarOrder ? draftQuestion.split(/;\s+(?=[A-Z])/).filter(Boolean) : [];
+    const draftQuestionsList = missingSlots.map(slot => slot.question);
     const draftSlotCount = verifiedItems.length + draftQuestionsList.filter(question => {
       const name = question.match(/"([^"]+)"/)?.[1];
       return !verifiedItems.some(item => name
@@ -836,12 +899,14 @@ export class OrderProcessor {
           UPDATE orders SET updated_at = updated_at
           WHERE id = ?1 AND status = 'clarification_needed' AND updated_at = ?2
         `).bind(activeClarOrder!.id, expectedDraftUpdatedAt),
-        reply(`out_clarification_${batchKey}`, { type: 'text', text: prompt })
+        reply(`out_clarification_${batchKey}`, { type: 'text', text: withFacts(prompt) })
       ], { reason: prompt });
     };
     const IDENTITY_PRODUCT_FORM = /\b(?:syrup|balm|oil|churna|chooranam|tailam|lehyam|legiyam|powder|tablets?|capsules?|drops|gel|cream|kwatham|arishtam|vati)\b/i;
     const SYMPTOM_OR_ADVICE_INTENT = /\b(?:(?:i|we|he|she|they|my\s+(?:child|son|daughter|kid|baby|mother|mom|father|dad|wife|husband|spouse|parent|brother|sister|friend|family))\s+(?:have|has|had|feel|feels|am|is|are|got|suffering|experiencing)|(?:i['’]m|i['’]ve|he['’]s|she['’]s|they['’]re|we['’]re|we['’]ve|they['’]ve)\s+(?:having|feeling|had|got|on|taking|using)|(?:on|taking|took|had|taken|using|used|use|prescribed)\s+(?:\d+\s+)?(?:tablets?|capsules?|drops|syrup|balm|oil|powder|medicines?)|(?:doctor|dr\.?|physician|clinician)\s+(?:told|asked|advised|recommended|suggested|prescribed|said)|(?:told|asked|advised|recommended|suggested|prescribed)\s+(?:(?:me|us|him|her|them)\s+)?to\s+(?:take|use)|(?:dose|dosage)\s+(?:is|was)|advice|help|info(?:rmation)?|details?|suggestions?|recommendations?|remed(?:y|ies)|treatment|cure|which\s+(?:medicine|tablet|syrup)|what\s+(?:should|can)\s+i)\b/i;
-    const identityQuestionEarly = activeClarOrder && /(?:(?:clarify|provide|missing).*(?:product name|exact name)|could not (?:identify|be recognised))/i.test(draftQuestion);
+    const identityQuestionEarly = missingSlots.some(slot => slot.field === 'product');
+    const sendSymptomReply = (text?: string) =>
+      sendMenu([conversationalCard('symptom', symptomReplyText(text))], { kind: 'symptom' });
     if (conversation.kind === 'symptom') {
       // If the draft asks for a product name and the reply is actually a product name with a
       // form keyword (not a symptom, intake state, or advice request), skip the symptom card and resolve the draft.
@@ -850,15 +915,22 @@ export class OrderProcessor {
           messages.every(m => m.type !== 'text' || !SYMPTOM_OR_ADVICE_INTENT.test(m.body ?? ''))) {
         // fall through to draft answer logic
       } else {
-        return sendMenu([conversationalCard('symptom')], { kind: 'symptom' });
+        const result = await extract({ replyContext: 'symptom', menuPolicy: 'disabled' });
+        return sendSymptomReply(result.replyText);
       }
     }
     if (conversation.kind === 'menu') {
-      return sendMenu(await buildProductMenu(db, conversation.action), { mode: conversation.action.mode });
+      const result = await extract({ menuHint: conversation.action });
+      if (result.symptomDetected) return sendSymptomReply(result.replyText);
+      const menu = result.menuMessages && result.menuAction?.mode === conversation.action.mode &&
+        result.menuAction.product_name === conversation.action.product_name
+        ? result.menuMessages
+        : addMenuIntro(await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, conversation.action)), copyFor('menu'));
+      return sendMenu(menu, { mode: conversation.action.mode });
     }
     const noOrderReply = () => reply(`out_other_${batchKey}`, {
       type: 'interactive',
-      interactive: productMenuShortcuts('No order was placed. To place an order, send the product name and quantity.')
+      interactive: productMenuShortcuts(withFacts('No order was placed. To place an order, send the product name and quantity.', 'cancelled'))
     });
     const handleDraftNegation = (): Promise<BatchOutcome> | null => {
       if (!activeClarOrder) return null;
@@ -873,6 +945,8 @@ export class OrderProcessor {
         const clarifyPrompt = itemList.length
           ? `Which item would you like to cancel (${itemList.join(', ')})? Reply "cancel" followed by the product name, or reply "cancel all".`
           : 'Which item would you like to cancel? Reply "cancel" followed by the product name, or reply "cancel all".';
+        const draftUpdatedAt = Math.max(now, expectedDraftUpdatedAt + 1);
+        const canonicalNotes = `${clarifyPrompt}\n\n${draftQuestion}`;
         return commitTerminal('clarification_needed', activeClarOrder.id, 'order.clarification_requested', [
           db.prepare(`
             INSERT INTO admin_events (cursor_id, event_type, entity_type, entity_id, customer_wa_id, details_json, created_at)
@@ -890,10 +964,10 @@ export class OrderProcessor {
           db.prepare(`
             UPDATE orders SET notes = ?1, updated_at = ?2
             WHERE id = ?3 AND status = 'clarification_needed' AND updated_at = ?4
-          `).bind(`${clarifyPrompt}\n\n${draftQuestion}`, Math.max(now, expectedDraftUpdatedAt + 1),
+          `).bind(canonicalNotes, draftUpdatedAt,
             activeClarOrder.id, expectedDraftUpdatedAt),
-          reply(`out_clarification_${batchKey}`, { type: 'text', text: clarifyPrompt })
-        ], { reason: clarifyPrompt });
+          reply(`out_clarification_${batchKey}`, { type: 'text', text: withFacts(clarifyPrompt) })
+        ], { reason: clarifyPrompt, missingSlots, draftUpdatedAt, canonicalNotes });
       }
       const removed = isFullCancel
         ? [...verifiedItems]
@@ -917,6 +991,7 @@ export class OrderProcessor {
         : (remainingQuestions.length
           ? remainingQuestions.join('; ')
           : `Please clarify or confirm the remaining item(s): ${remaining.map(i => i.rawInputName).join(', ')}.`);
+      const draftUpdatedAt = Math.max(now, expectedDraftUpdatedAt + 1);
       const removedLabels = removed.length
         ? removed.map(i => i.rawInputName)
         : removedQuestions.map(q => q.match(/"([^"]+)"/)?.[1]).filter((n): n is string => Boolean(n));
@@ -924,7 +999,7 @@ export class OrderProcessor {
         ? noOrderReply()
         : reply(`out_clarification_${batchKey}`, {
             type: 'text',
-            text: `${removedLabels.length ? `Removed ${removedLabels.join(', ')} from your draft.\n\n` : ''}${nextNotes}`
+            text: withFacts(`${removedLabels.length ? `Removed ${removedLabels.join(', ')} from your draft.\n\n` : ''}${nextNotes}`)
           });
       const statements: D1PreparedStatement[] = [
         db.prepare(`
@@ -937,7 +1012,7 @@ export class OrderProcessor {
           'DELETE FROM order_items WHERE order_id = ?1 AND raw_input_name = ?2'
         ).bind(activeClarOrder.id, item.rawInputName)),
         db.prepare('UPDATE orders SET status = ?1, notes = ?2, updated_at = ?3 WHERE id = ?4')
-          .bind(status, nextNotes, Math.max(now, expectedDraftUpdatedAt + 1), activeClarOrder.id),
+          .bind(status, nextNotes, draftUpdatedAt, activeClarOrder.id),
         ...messages.map(m => db.prepare(
           'INSERT OR IGNORE INTO order_messages (order_id, message_id, created_at) VALUES (?1, ?2, ?3)'
         ).bind(activeClarOrder.id, m.id, now)),
@@ -945,10 +1020,15 @@ export class OrderProcessor {
       ];
       return commitTerminal(status, activeClarOrder.id,
         status === 'clarification_needed' ? 'order.clarification_requested' : 'customer.non_order_received',
-        statements, { negatedOrder: true });
+        statements, { negatedOrder: true, ...(status === 'clarification_needed' ? {
+          draftUpdatedAt,
+          canonicalNotes: nextNotes,
+          missingSlots: remainingQuestions.length ? missingSlots.filter(slot => remainingQuestions.includes(slot.question)) : draftSlots([nextNotes])
+        } : {}) });
     };
     if (blanketNegation || blanketDraftCancel || conversation.kind === 'negated_order' ||
         (!existingOrderId && !mediaBuffers.length && orderClauses.negatedParts.length && !orderClauses.affirmativeParts.length)) {
+      await extract({ replyContext: 'cancellation', menuPolicy: 'disabled' });
       const handledDraft = !blanketNegation || orderClauses.blanket ? handleDraftNegation() : null;
       if (handledDraft) return handledDraft;
       const statements: D1PreparedStatement[] = [noOrderReply()];
@@ -958,8 +1038,15 @@ export class OrderProcessor {
       return commitTerminal('other_handled', existingOrderId, 'customer.non_order_received', statements, { negatedOrder: true });
     }
     if (conversation.kind === 'greeting' || conversation.kind === 'acknowledgement') {
-      if (activeClarOrder) return repeatDraft();
-      if (conversation.kind === 'greeting') return sendMenu([conversationalCard('greeting')], { kind: 'greeting' });
+      if (activeClarOrder) {
+        await extract({ replyContext: 'clarification', menuPolicy: 'disabled' });
+        return repeatDraft();
+      }
+      if (conversation.kind === 'greeting') {
+        const result = await extract({ replyContext: 'greeting', menuPolicy: 'disabled' });
+        if (result.symptomDetected) return sendSymptomReply(result.replyText);
+        return sendMenu([conversationalCard('greeting', copyFor('greeting'))], { kind: 'greeting' });
+      }
       return commitTerminal('other_handled', undefined, 'customer.acknowledged', []);
     }
 
@@ -971,13 +1058,11 @@ export class OrderProcessor {
       item => isPlaceholderItemName(item.rawInputName) || isPlaceholderItemName(item.name)
     );
     const hasPlaceholderItem = placeholderItems.length > 0;
-    const asksForNameClauses = draftQuestion.split(/;\s+(?=[A-Z])/)
-      .filter(q => /(?:(?:clarify|provide|missing).*(?:product name|exact name)|could not (?:identify|be recognised))/i.test(q));
+    const asksForNameClauses = missingSlots.filter(slot => slot.field === 'product').map(slot => slot.question);
     const draftNames = [
       ...verifiedNonPlaceholderItems.map(item => item.rawInputName),
-      ...draftQuestion.split(/;\s+(?=[A-Z])/)
-        .filter(q => !/(?:(?:clarify|provide|missing).*(?:product name|exact name)|could not (?:identify|be recognised))/i.test(q))
-        .flatMap(q => Array.from(q.matchAll(/"([^"]+)"/g), match => match[1]))
+      ...missingSlots.filter(slot => slot.field !== 'product')
+        .flatMap(slot => Array.from(slot.question.matchAll(/"([^"]+)"/g), match => match[1]))
     ].filter(name => !isPlaceholderItemName(name));
     const draftSources = clarSourceMessages.filter(message => message.type === 'text')
       .map(message => message.body || '');
@@ -1019,6 +1104,7 @@ export class OrderProcessor {
     // If the draft asks for a product name (identity question) and the reply has no explicit
     // product name (just quantities or generic answers), repeat the draft question.
     if (activeClarOrder && identityQuestion && !likelyDraftAnswer && relativeAnswer) {
+      await extract({ replyContext: 'clarification', menuPolicy: 'disabled' });
       return repeatDraft();
     }
 
@@ -1027,27 +1113,16 @@ export class OrderProcessor {
     expectedDraftUpdatedAt = activeClarOrder?.updated_at ?? 0;
 
     // 9. Call AI Gateway for multimodal intent and item extraction with bounded context
-    let extraction: Awaited<ReturnType<typeof AIGatewayService.extract>>;
-    try {
-      extraction = await AIGatewayService.extract(env, {
-        customerWaId,
-        messages,
-        recentContext: extractionHistory,
-        mediaBuffers,
-        menuPolicy: menuDisabled ? 'disabled' : 'default',
-        ...(likelyDraftAnswer ? { draftContext: {
-          question: draftQuestion,
-          verifiedItems: verifiedNonPlaceholderItems.map(({ name, quantity }) => ({ name, quantity })),
-          sources: clarSourceMessages
-        } } : {})
-      });
-    } catch (extractErr: any) {
-      extraction = { intent: 'other', items: [], issues: [], requiresManualReview: true, reviewReason: extractErr.message };
-    }
+    const extraction = await extract({
+      recentContext: extractionHistory,
+      menuPolicy: menuDisabled ? 'disabled' : 'default',
+      draftContext: likelyDraftAnswer ? extractionDraft : undefined
+    });
 
-    const customer = await db.prepare(
-      'SELECT name FROM customers WHERE wa_id = ?1'
-    ).bind(customerWaId).first<{ name: string | null }>();
+    if (extraction.symptomDetected) return sendSymptomReply(extraction.replyText);
+    if (conversation.kind === 'purchase' && orderClauses.hasAffirmedSymptoms) {
+      needsClinician = true;
+    }
 
     // 10. Handle Manual Review Required / Unsupported Capability
     if (extraction.requiresManualReview || (existingOrderId && extraction.intent === 'order' && !extraction.items.length)) {
@@ -1065,7 +1140,8 @@ export class OrderProcessor {
       return sendMenu(extraction.menuMessages, { mode: extraction.menuAction?.mode });
     }
     if (extraction.menuAction) {
-      return sendMenu(await buildProductMenu(db, extraction.menuAction), { mode: extraction.menuAction.mode });
+      const menu = await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, extraction.menuAction!));
+      return sendMenu(addMenuIntro(menu, copyFor('menu')), { mode: extraction.menuAction.mode });
     }
     if (extraction.intent !== 'order' || !extraction.items.length) {
       if (activeClarOrder && orderClauses.negatedParts.length > 0) {
@@ -1074,7 +1150,7 @@ export class OrderProcessor {
       }
       if (likelyDraftAnswer && activeClarOrder) return repeatDraft();
       const enquiry = extraction.intent === 'enquiry';
-      const guidance = enquiry ? undefined : 'To place an order, send the product name and quantity.';
+      const guidance = copyFor('enquiry') ?? (enquiry ? undefined : 'To place an order, send the product name and quantity.');
       const statements = [reply(`out_${enquiry ? 'enquiry' : 'other'}_${batchKey}`, {
         type: 'interactive',
         interactive: productMenuShortcuts(guidance)
@@ -1293,10 +1369,7 @@ export class OrderProcessor {
         if (handledDraft) return handledDraft;
       }
       if (!textConflictQuestions.length && !extraction.items.length && (!activeClarOrder || !likelyDraftAnswer || !activeVerifiedItems.length)) {
-        const statements = [reply(`out_other_${batchKey}`, {
-          type: 'interactive',
-          interactive: productMenuShortcuts('No order was placed. To place an order, send the product name and quantity.')
-        })];
+        const statements = [noOrderReply()];
         if (existingOrderId) {
           statements.push(db.prepare(
             "UPDATE orders SET status = 'cancelled', notes = 'Negated order or symptom statement', updated_at = ?1 WHERE id = ?2"
@@ -1326,7 +1399,7 @@ export class OrderProcessor {
         .some(text => orderQuantitiesInReply(text).length > 0 && !quantityMatchesReply(text, item));
     };
     if (activeClarOrder && likelyDraftAnswer) {
-      const quantityQuestions = draftQuestion.split(/;\s+(?=[A-Z])/).filter(question => /\b(?:quantity|how many|pack size|unit)\b/i.test(question));
+      const quantityQuestions = draftQuestionsList.filter(question => /\b(?:quantity|how many|pack size|unit)\b/i.test(question));
       const nonFillerText = currentText.filter(t => !POLITE_FILLER.test(t.trim()));
       if (quantityQuestions.length > 1 && (
         (nonFillerText.length === 1 && isQuantityAnswer(nonFillerText[0])) ||
@@ -1367,7 +1440,7 @@ export class OrderProcessor {
           if (clausesForTxt.some(c => clauseMatchesProductSymmetrically(c, vi.rawInputName) || clauseMatchesProductSymmetrically(c, vi.name))) {
             return true;
           }
-          const asksAboutVi = draftQuestion.split(/;\s+(?=[A-Z])/).some(q => {
+          const asksAboutVi = draftQuestionsList.some(q => {
             const askedProduct = q.match(/"([^"]+)"/)?.[1];
             return !askedProduct || mentionsProduct(vi.rawInputName, askedProduct) || mentionsProduct(vi.name, askedProduct);
           });
@@ -1438,7 +1511,7 @@ export class OrderProcessor {
         }
       }
 
-      const nonNameQuestions = draftQuestion.split(/;\s+(?=[A-Z])/)
+      const nonNameQuestions = draftQuestionsList
         .filter(q => !/(?:(?:clarify|provide|missing).*(?:product name|exact name)|could not (?:identify|be recognised))/i.test(q))
         .filter(q => {
           const askedProduct = q.match(/"([^"]+)"/)?.[1];
@@ -1501,7 +1574,7 @@ export class OrderProcessor {
               updClauses.some(c => orderQuantitiesInReply(c).length > 0 && quantityMatchesReply(c, upd)))) {
             nextQty = upd.quantity;
           }
-          const draftAsksPriceForVi = draftQuestion.split(/;\s+(?=[A-Z])/).some(q => {
+          const draftAsksPriceForVi = draftQuestionsList.some(q => {
             if (!/\b(?:price|paise|mrp)\b/i.test(q)) return false;
             const askedProduct = q.match(/"([^"]+)"/)?.[1];
             return !askedProduct || mentionsProduct(vi.rawInputName, askedProduct) || mentionsProduct(vi.name, askedProduct);
@@ -1597,7 +1670,8 @@ export class OrderProcessor {
 
     // 14. Validate items against catalog
     const defaultDemoPricePaise = Number(env.DEMO_FALLBACK_PRICE_PAISE) || 10000;
-    const validation = await CatalogValidationService.validateItems(db, extraction.items, defaultDemoPricePaise);
+    const validation = await measureStage(stages, 'd1ReadMs', () =>
+      CatalogValidationService.validateItems(db, extraction.items, defaultDemoPricePaise));
     for (const msg of groundingClarifications) {
       validation.hasAmbiguities = true;
       validation.clarifications.push(msg);
@@ -1681,28 +1755,15 @@ export class OrderProcessor {
         batchStmts.push(db.prepare('INSERT OR IGNORE INTO order_messages (order_id, message_id, created_at) VALUES (?1, ?2, ?3)').bind(orderId, m.id, now));
       }
 
-      const clarificationMessage =
-        '🌿 *VYDY AYUSH STORE — ORDER CLARIFICATION*\n\n' +
-        'Thank you for your order! Before we can confirm your order, please clarify:\n\n' +
-        validation.clarifications.map((c, i) => `${i + 1}. ${c}`).join('\n\n') +
-        '\n\n_Please reply directly with the missing details._';
+      const clarificationMessage = withFacts(validation.clarifications.map((c, i) => `${i + 1}. ${c}`).join('\n\n'));
 
-      const outboxId = `out_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      batchStmts.push(
-        db.prepare(`
-          INSERT INTO outbox (id, dedupe_key, customer_wa_id, message_type, payload_json, status, attempts, next_attempt_at, created_at, updated_at)
-          VALUES (?1, ?2, ?3, 'text', ?4, 'pending', 0, ?5, ?5, ?5)
-          ON CONFLICT(dedupe_key) DO NOTHING
-        `).bind(outboxId, `out_clarification_${batchKey}`, customerWaId, JSON.stringify({
-          to: customerWaId,
-          type: 'text',
-          orderId,
-          text: clarificationMessage
-        }), now)
-      );
+      batchStmts.push(reply(`out_clarification_${batchKey}`, {
+        type: 'text', orderId, text: clarificationMessage
+      }));
 
       return commitTerminal('clarification_needed', orderId, 'order.clarification_requested', batchStmts,
-        { clarifications: validation.clarifications });
+        { clarifications: validation.clarifications, missingSlots: draftSlots(validation.clarifications),
+          draftUpdatedAt: safeClarNow, canonicalNotes: validation.clarifications.join('; ') });
     }
 
     // 16. All items validated: Deterministic Integer Paise Billing with tax-inclusive MRP semantics
@@ -1736,7 +1797,10 @@ export class OrderProcessor {
       customerWaId,
       calculation,
       customer?.name,
-      billUrl
+      billUrl,
+      'placed',
+      copyFor('placed'),
+      safeReplyText(extraction.replyClosing, 'placed')
     );
 
     const billSnapshot = {
@@ -1859,9 +1923,10 @@ export class OrderProcessor {
         subtotal, tax_total, tax_breakdown_json, discount_total,
         shipping_fee, rounding_adjustment, grand_total, currency,
         notes, formatted_wa_message, created_at, updated_at
-      ) VALUES (?1, ?2, ?3, 'draft', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'INR', ?12, ?13, ?14, ?14)
+      ) VALUES (?1, ?2, ?3, 'placed', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'INR', ?12, ?13, ?14, ?14)
       ON CONFLICT(id) DO UPDATE SET
         invoice_number = excluded.invoice_number,
+        status = excluded.status,
         items_json = excluded.items_json,
         subtotal = excluded.subtotal,
         tax_total = excluded.tax_total,
@@ -1890,22 +1955,15 @@ export class OrderProcessor {
     ));
 
     // Atomic Outbox statement (guarantees confirmation message is committed with the order)
-    const outboxId = `out_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const outboxDedupeKey = `out_placed_${orderId}_rev${revision}`;
-    const outboxPayload = JSON.stringify({
+    const outboxPayload = {
       to: customerWaId,
       type: 'text',
       orderId,
       text: formattedQuote
-    });
+    } satisfies OutboxMessagePayload;
 
-    batchStatements.push(db.prepare(`
-      INSERT INTO outbox (
-        id, dedupe_key, customer_wa_id, message_type,
-        payload_json, status, attempts, next_attempt_at, created_at, updated_at
-      ) VALUES (?1, ?2, ?3, 'text', ?4, 'pending', 0, ?5, ?5, ?5)
-      ON CONFLICT(dedupe_key) DO NOTHING
-    `).bind(outboxId, outboxDedupeKey, customerWaId, outboxPayload, now));
+    batchStatements.push(reply(outboxDedupeKey, outboxPayload));
 
     return commitTerminal('placed', orderId, 'order.placed', batchStatements, {
       invoiceNumber,

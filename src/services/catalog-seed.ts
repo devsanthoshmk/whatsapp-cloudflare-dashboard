@@ -229,116 +229,53 @@ export const SEED_AYUSH_PRODUCTS: Omit<ProductCatalogItem, 'id' | 'created_at' |
   }))
 ];
 
+const catalogInitialization = new WeakMap<D1Database, Promise<{ seeded: boolean; count: number }>>();
+
 export async function ensureDatabaseAndCatalog(db: D1Database): Promise<{ seeded: boolean; count: number }> {
-  const ddlStatements = [
-    `CREATE TABLE IF NOT EXISTS chat_embeddings (
-      id TEXT PRIMARY KEY,
-      message_id TEXT NOT NULL,
-      customer_wa_id TEXT NOT NULL,
-      chunk_index INTEGER NOT NULL DEFAULT 0,
-      chunk_text TEXT NOT NULL,
-      embedding_dimension INTEGER NOT NULL,
-      embedding_vector TEXT NOT NULL,
-      is_normalized INTEGER NOT NULL DEFAULT 1,
-      metadata TEXT,
-      created_at INTEGER NOT NULL
-    )`,
-    `CREATE INDEX IF NOT EXISTS idx_embeddings_customer ON chat_embeddings(customer_wa_id, created_at DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_embeddings_message ON chat_embeddings(message_id)`,
-    `CREATE TABLE IF NOT EXISTS product_catalog (
-      id TEXT PRIMARY KEY,
-      sku TEXT UNIQUE NOT NULL,
-      name TEXT NOT NULL,
-      classical_name TEXT,
-      category TEXT NOT NULL,
-      hsn_code TEXT NOT NULL,
-      gst_rate REAL NOT NULL,
-      unit_mrp REAL NOT NULL,
-      unit_measure TEXT NOT NULL,
-      stock_quantity INTEGER NOT NULL DEFAULT 100,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      description TEXT,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    )`,
-    `CREATE INDEX IF NOT EXISTS idx_catalog_sku ON product_catalog(sku)`,
-    `CREATE INDEX IF NOT EXISTS idx_catalog_name ON product_catalog(name)`,
-    `CREATE INDEX IF NOT EXISTS idx_catalog_category ON product_catalog(category)`,
-    `CREATE TABLE IF NOT EXISTS billing_records (
-      id TEXT PRIMARY KEY,
-      invoice_number TEXT UNIQUE NOT NULL,
-      customer_wa_id TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'draft',
-      source_message_id TEXT,
-      source_media_type TEXT,
-      extraction_metadata TEXT,
-      items_json TEXT NOT NULL,
-      subtotal REAL NOT NULL,
-      tax_total REAL NOT NULL,
-      tax_breakdown_json TEXT NOT NULL,
-      discount_total REAL NOT NULL DEFAULT 0.0,
-      shipping_fee REAL NOT NULL DEFAULT 0.0,
-      rounding_adjustment REAL NOT NULL DEFAULT 0.0,
-      grand_total REAL NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'INR',
-      payment_link TEXT,
-      notes TEXT,
-      formatted_wa_message TEXT,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    )`,
-    `CREATE INDEX IF NOT EXISTS idx_billing_customer ON billing_records(customer_wa_id, created_at DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_billing_invoice ON billing_records(invoice_number)`,
-    `CREATE INDEX IF NOT EXISTS idx_billing_status ON billing_records(status)`
-  ];
-
-  for (const sql of ddlStatements) {
-    try {
-      await db.prepare(sql).run();
-    } catch (e: any) {
-      console.error('[DDL ERROR]:', e?.message || e);
-    }
-  }
-
-  try {
-    // Seed catalog items
-    const now = Date.now();
-    const statements: D1PreparedStatement[] = [];
-
-    for (let i = 0; i < SEED_AYUSH_PRODUCTS.length; i++) {
-      const item = SEED_AYUSH_PRODUCTS[i];
-      const id = `prod_${item.sku.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
-      statements.push(
-        db.prepare(`
-          INSERT OR IGNORE INTO product_catalog (
-            id, sku, name, classical_name, category, hsn_code,
-            gst_rate, unit_mrp, unit_measure, stock_quantity,
-            is_active, description, created_at, updated_at
-          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-        `).bind(
-          id,
-          item.sku,
-          item.name,
-          item.classical_name || null,
-          item.category,
-          item.hsn_code,
-          item.gst_rate,
-          item.unit_mrp,
-          item.unit_measure,
-          item.stock_quantity,
-          item.is_active,
-          item.description || null,
-          now,
-          now
-        )
-      );
-    }
-
-    const inserts = await db.batch(statements);
-    const total = await db.prepare('SELECT COUNT(*) as cnt FROM product_catalog').first<{ cnt: number }>();
-    return { seeded: inserts.some(result => result.meta.changes > 0), count: total?.cnt ?? 0 };
-  } catch (err: any) {
-    console.error('[CATALOG SEED ERROR]:', err?.message || err);
+  const existing = catalogInitialization.get(db);
+  if (existing) return { seeded: false, count: (await existing).count };
+  const initialization = seedCatalog(db).catch(error => {
+    catalogInitialization.delete(db);
+    console.error('[CATALOG SEED ERROR]:', error);
     return { seeded: false, count: 0 };
-  }
+  });
+  catalogInitialization.set(db, initialization);
+  return initialization;
+}
+
+async function seedCatalog(db: D1Database) {
+  const skus = SEED_AYUSH_PRODUCTS.map(item => item.sku);
+  const { results } = await db.prepare(`SELECT sku FROM product_catalog WHERE sku IN (${skus.map(() => '?').join(', ')})`)
+    .bind(...skus).all<{ sku: string }>();
+  const present = new Set((results ?? []).map(row => row.sku));
+  const now = Date.now();
+  const statements = SEED_AYUSH_PRODUCTS.filter(item => !present.has(item.sku)).map(item => {
+    const id = `prod_${item.sku.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+    return db.prepare(`
+      INSERT OR IGNORE INTO product_catalog (
+        id, sku, name, classical_name, category, hsn_code,
+        gst_rate, unit_mrp, unit_measure, stock_quantity,
+        is_active, description, created_at, updated_at
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    `).bind(
+      id,
+      item.sku,
+      item.name,
+      item.classical_name || null,
+      item.category,
+      item.hsn_code,
+      item.gst_rate,
+      item.unit_mrp,
+      item.unit_measure,
+      item.stock_quantity,
+      item.is_active,
+      item.description || null,
+      now,
+      now
+    );
+  });
+
+  const inserts = statements.length ? await db.batch(statements) : [];
+  const total = await db.prepare('SELECT COUNT(*) as cnt FROM product_catalog').first<{ cnt: number }>();
+  return { seeded: inserts.some(result => result.meta.changes > 0), count: total?.cnt ?? 0 };
 }
