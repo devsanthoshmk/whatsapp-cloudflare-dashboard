@@ -1262,3 +1262,50 @@ test('ackSent is false when OutboxService.processById returns outcome "failed" o
     processSpy.mock.restore();
   }
 });
+
+test('out_selection_ and out_selection_list_ suppress delayed ACK in delayed-ack and outbox', async () => {
+  for (const prefix of ['out_selection_', 'out_selection_list_']) {
+    const d1 = createRealD1();
+    const storage = createMockDOStorage();
+    const env = makeEnv(d1);
+    const waId = '919100000201';
+    const batchKey = `batch_${prefix}suppressed`;
+    seedCustomer(d1, waId);
+    seedJob(d1, batchKey, waId);
+    await OutboxService.enqueue(d1, {
+      dedupeKey: `${prefix}${batchKey}`,
+      customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Selection reply ready' }
+    });
+    let finish;
+    const running = runWithDelayedAck(
+      { db: d1, env, storage, now: () => 15000, delay: createTestDelay().delayFn },
+      () => new Promise(resolve => { finish = resolve; }),
+      batchKey,
+      waId,
+      false,
+      0
+    );
+    await new Promise(resolve => setImmediate(resolve));
+    finish({ success: true, status: 'menu_handled' });
+    assert.equal((await running).ackSent, false);
+    assert.equal(countOutboxByDedupe(d1, `out_ack_${batchKey}`), 0, `${prefix} must suppress ACK insert`);
+
+    // Also verify OutboxService.processPending cancels a pre-existing ACK when selection reply exists
+    const batchKey2 = `batch_${prefix}pending_ack`;
+    seedJob(d1, batchKey2, waId);
+    const preAck = await OutboxService.enqueue(d1, {
+      dedupeKey: `out_ack_${batchKey2}`,
+      customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Your messages are being processed.' }
+    });
+    await OutboxService.enqueue(d1, {
+      dedupeKey: `${prefix}${batchKey2}`,
+      customerWaId: waId,
+      payload: { to: waId, type: 'text', text: 'Selection reply ready 2' }
+    });
+    assert.equal((await OutboxService.processById(d1, env, preAck.id)).outcome, 'skipped');
+    assert.equal(d1.sqlite.prepare('SELECT status FROM outbox WHERE id = ?').get(preAck.id).status, 'cancelled');
+    d1.sqlite.close();
+  }
+});

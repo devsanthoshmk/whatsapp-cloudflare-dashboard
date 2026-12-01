@@ -48,6 +48,8 @@
     "AI_GATEWAY_MODEL": "gemini-3.8-flash-low",
     "PUBLIC_APP_URL": "https://whatsapp-cloudflare-dashboard.sanpro.workers.dev",
     "MOCK_OUTBOUND": "false",
-    "DEMO_FALLBACK_PRICE_PAISE": "10000"
+    "DEMO_FALLBACK_PRICE_PAISE": "10000",
+    "WHATSAPP_PRODUCT_FLOW_ID": "",
+    "WHATSAPP_PRODUCT_FLOW_MODE": "published"
   }
 }

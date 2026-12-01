@@ -1,5 +1,5 @@
 import type { MenuAction } from '../contracts/order.ts';
-import type { AIToolDefinition, Message, ProductCatalogItem } from '../types.ts';
+import type { AIToolDefinition, Env, Message, ProductCatalogItem } from '../types.ts';
 import { ensureDatabaseAndCatalog } from './catalog-seed.ts';
 import type { WhatsAppInteractive } from './outbox.ts';
 
@@ -41,7 +41,7 @@ export function interactiveReply(message: { interactive?: {
   if (interactive?.type === 'list_reply') return interactive.list_reply;
 }
 
-export function menuActionFromReply(rawPayload: string | null | undefined, messageId: string): MenuAction | undefined {
+function productReply(rawPayload: string | null | undefined, messageId: string): { id: string; contextId?: string } | undefined {
   if (!rawPayload) return;
   try {
     const payload = JSON.parse(rawPayload);
@@ -49,16 +49,26 @@ export function menuActionFromReply(rawPayload: string | null | undefined, messa
       (entry: any) => entry.changes ?? []
     ).flatMap((change: any) => change.value?.messages ?? []).find((msg: any) => msg.id === messageId);
     const id = message && (message.wamid ?? message.id) === messageId && interactiveReply(message)?.id;
-    if (typeof id !== 'string') return;
-    const target = navigation.find(item => item.id === id);
-    if (target) return { mode: target.mode };
-    const sku = id.slice(PRODUCT_PREFIX.length);
-    if (id.startsWith(PRODUCT_PREFIX) && sku && sku.length <= 160) {
-      return { mode: 'requested_product', product_name: sku };
-    }
+    const contextId = message?.context?.wamid ?? message?.context?.id;
+    if (typeof id === 'string') return { id, ...(typeof contextId === 'string' ? { contextId } : {}) };
   } catch {
     // Older or unrelated webhook payloads still go through extraction as text.
   }
+}
+
+export function cartActionFromReply(rawPayload: string | null | undefined, messageId: string) {
+  const { id, contextId } = productReply(rawPayload, messageId) ?? {};
+  if (id === 'vydy:cart:confirm') return { kind: 'confirm' as const, contextId };
+  if (id === 'vydy:cart:clear') return { kind: 'clear' as const, contextId };
+  const sku = id?.startsWith(PRODUCT_PREFIX) ? id.slice(PRODUCT_PREFIX.length) : '';
+  if (sku && sku.length <= 160) return { kind: 'add' as const, sku };
+}
+
+export function menuActionFromReply(rawPayload: string | null | undefined, messageId: string): MenuAction | undefined {
+  const id = productReply(rawPayload, messageId)?.id;
+  if (id === 'vydy:menu:cart_add') return { mode: 'full' };
+  const target = navigation.find(item => item.id === id);
+  if (target) return { mode: target.mode };
 }
 
 const AMOUNTS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, half: 0.5, quarter: 0.25 };
@@ -264,8 +274,9 @@ export function classifyConversationalBatch(
       }
       if (subject && (ADVICE_SUBJECT.test(subject) ||
           (PRODUCT_FORM.test(subject) && /^\p{L}+$/u.test(subject) && clauses.some(hasAffirmedSymptom)))) continue;
-      if ((hasOrderQuantity(part) && !INTAKE_CONTEXT.test(part) && !BROWSE_COUNT_CONTEXT.test(part) && !namedEnquiry(clause) && !GENERIC_SUBJECT.test(subject ?? part)) ||
-          (hasUnitlessPurchase(part) && !namedEnquiry(clause) && !GENERIC_SUBJECT.test(subject ?? part)) ||
+      const purchaseCheckPart = part.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+      if ((hasOrderQuantity(purchaseCheckPart) && !INTAKE_CONTEXT.test(part) && !BROWSE_COUNT_CONTEXT.test(part) && !namedEnquiry(clause) && !GENERIC_SUBJECT.test(subject ?? part)) ||
+          (hasUnitlessPurchase(purchaseCheckPart) && !namedEnquiry(clause) && !GENERIC_SUBJECT.test(subject ?? part)) ||
           (subject && !BROWSE_SUBJECT.test(subject) && !GENERIC_SUBJECT.test(subject))) return { kind: 'purchase' };
     }
   }
@@ -296,7 +307,7 @@ export function classifyConversationalBatch(
   if (isProductNamePromptReply &&
       !hasNegatedOrderClause &&
       !hasIntakeContextInBatch &&
-      /^\p{L}[\p{L}\p{N}\s''-]{0,159}$/u.test(pnpName) &&
+      /^\p{L}[\p{L}\p{N}\s'’\-&()./]{0,159}$/u.test(pnpName) &&
       PRODUCT_FORM.test(pnpName) &&
       !AFFIRMATION.test(pnpName) &&
       !ADVICE_SUBJECT.test(pnpName) &&
@@ -328,7 +339,7 @@ export function classifyConversationalBatch(
       return { kind: 'menu', action: { mode: 'full' } };
     }
     if (!INTAKE_CONTEXT.test(pnpName) &&
-        /^\p{L}[\p{L}\p{N}\s''-]{0,159}$/u.test(pnpName) &&
+        /^\p{L}[\p{L}\p{N}\s'’\-&()./]{0,159}$/u.test(pnpName) &&
         !SYMPTOM.test(pnpName) &&
         !ADVICE_SUBJECT.test(pnpName) &&
         !BROWSE_COUNT_CONTEXT.test(pnpName) &&
@@ -508,6 +519,14 @@ function buttons(body: string, options: readonly { id: string; title: string }[]
   };
 }
 
+export function selectionCartButtons(body: string): WhatsAppInteractive {
+  return buttons(body, [
+    { id: 'vydy:menu:cart_add', title: 'Add more products' },
+    { id: 'vydy:cart:confirm', title: 'Confirm Order' },
+    { id: 'vydy:cart:clear', title: 'Clear selection' }
+  ]);
+}
+
 export function productMenuShortcuts(guidance?: string): WhatsAppInteractive {
   const body = `Browse our Siddha and Ayurveda products using the buttons below. ${REQUEST_HINT}`;
   return buttons(guidance ? `${guidance}\n\n${body}` : body, navigation.slice(0, 3));
@@ -540,7 +559,7 @@ export async function catalogPromptContext(db: D1Database, messages: Message[], 
   const { results } = await db.prepare(`
     SELECT name, classical_name, category, stock_quantity > 0 AS in_stock
     FROM product_catalog WHERE is_active = 1 AND (
-      (stock_quantity > 0 AND ((?1 = 1 AND sku LIKE 'AYU-CLA-%') OR (?2 = 1 AND sku LIKE 'SID-CLA-%')))
+      (stock_quantity > 0 AND ((?1 = 1 AND (sku LIKE 'AYU-CLA-%' OR sku LIKE 'AYU-PRO-%')) OR (?2 = 1 AND sku LIKE 'SID-CLA-%')))
       OR EXISTS (SELECT 1 FROM json_each(?3) WHERE INSTR(LOWER(name), value) > 0
         OR INSTR(LOWER(classical_name), value) > 0 OR LOWER(sku) = value)
     )
@@ -557,59 +576,250 @@ const productForms: Record<string, string> = {
   churna: 'Herbal powder',
   vati_gutika: 'Tablets',
   oil_tailam: 'Herbal oil',
-  arishtam: 'Fermented herbal liquid'
+  arishtam: 'Fermented herbal liquid',
+  proprietary_formulation: 'Ayurvedic formulation',
+  wellness: 'Ayurvedic wellness'
 };
 
-export async function buildProductMenu(db: D1Database, action: MenuAction): Promise<WhatsAppInteractive[]> {
+const FORM_SYNONYMS: Record<string, string> = {
+  powder: 'powder', churna: 'powder', curna: 'powder', churnam: 'powder', chooranam: 'powder', choornam: 'powder',
+  oil: 'oil', tailam: 'oil', thailam: 'oil',
+  tablet: 'tablet', tablets: 'tablet', tab: 'tablet', tabs: 'tablet', vati: 'tablet', gutika: 'tablet', pill: 'tablet', pills: 'tablet',
+  capsule: 'capsule', capsules: 'capsule', cap: 'capsule', caps: 'capsule',
+  paste: 'paste', jam: 'paste', lehyam: 'paste', legiyam: 'paste', avaleha: 'paste', awaleha: 'paste', rasayanam: 'paste', ubtan: 'paste',
+  liquid: 'liquid', tonic: 'liquid', decoction: 'liquid', kwatham: 'liquid', kasayam: 'liquid', kashayam: 'liquid', kudineer: 'liquid', arishtam: 'liquid', aristam: 'liquid', syrup: 'liquid',
+  balm: 'balm', malahara: 'balm', ointment: 'balm', cream: 'balm',
+  rollon: 'rollon', lepam: 'rollon',
+  serum: 'serum', drops: 'drops', gel: 'gel'
+};
+const CATEGORY_FORMS: Record<string, string> = {
+  churna: 'powder',
+  vati_gutika: 'tablet',
+  oil_tailam: 'oil',
+  arishtam: 'liquid'
+};
+const QUERY_STOP_WORDS = new Set([
+  'of', 'the', 'and', 'for', 'in', 'with', 'a', 'an',
+  'pack', 'packs', 'packet', 'packets', 'pkt', 'pkts',
+  'bottle', 'bottles', 'box', 'boxes', 'jar', 'jars', 'tube', 'tubes', 'sachet', 'sachets', 'pouch', 'pouches'
+]);
+
+function normalizeTokens(text: string): string[] {
+  return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+function tokenMatches(queryToken: string, productToken: string): boolean {
+  if (queryToken === productToken) return true;
+  if (queryToken.length >= 4 && productToken.startsWith(queryToken)) return true;
+  if (productToken.length >= 4 && queryToken.startsWith(productToken) && Math.abs(queryToken.length - productToken.length) <= 3) {
+    return true;
+  }
+  return false;
+}
+
+export function matchCatalogProducts(query: string, products: readonly ProductCatalogItem[]): ProductCatalogItem[] {
+  const q = query.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!q || !/[\p{L}\p{N}]/u.test(q)) return [];
+
+  const exactSku = products.filter(p => p.sku.toLowerCase() === q);
+  if (exactSku.length) return exactSku;
+
+  const exactName = products.filter(p => p.name.toLowerCase() === q || p.classical_name?.toLowerCase() === q);
+  if (exactName.length) return exactName;
+
+  const qWithoutParens = q.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  if (qWithoutParens && qWithoutParens !== q) {
+    const exactWithoutParens = products.filter(
+      p => p.name.toLowerCase() === qWithoutParens || p.classical_name?.toLowerCase() === qWithoutParens
+    );
+    if (exactWithoutParens.length) return exactWithoutParens;
+  }
+
+  const substrTerm = qWithoutParens || q;
+  if (substrTerm.length >= 3) {
+    const substrMatches = products.filter(
+      p => p.name.toLowerCase().includes(substrTerm) || p.classical_name?.toLowerCase().includes(substrTerm)
+    );
+    if (substrMatches.length) {
+      return [...substrMatches].sort((a, b) => a.name.length - b.name.length || a.sku.localeCompare(b.sku));
+    }
+  }
+
+  const rawTokens = normalizeTokens(qWithoutParens || q).filter(tok => !QUERY_STOP_WORDS.has(tok));
+  const qForms = [...new Set(rawTokens.map(tok => FORM_SYNONYMS[tok]).filter(Boolean))];
+  const qCore = rawTokens.filter(tok => !FORM_SYNONYMS[tok] && tok.length >= 2);
+  if (!qCore.length) return [];
+
+  const scored: Array<{ product: ProductCatalogItem; score: number }> = [];
+  for (const product of products) {
+    const prodWords = normalizeTokens(`${product.name} ${product.classical_name ?? ''}`).filter(tok => !QUERY_STOP_WORDS.has(tok));
+    if (!prodWords.length) continue;
+
+    const prodForms = new Set<string>(prodWords.map(w => FORM_SYNONYMS[w]).filter(Boolean));
+    if (CATEGORY_FORMS[product.category]) prodForms.add(CATEGORY_FORMS[product.category]);
+    if (qForms.length && prodForms.size && !qForms.some(f => prodForms.has(f))) continue;
+
+    let exactHits = 0;
+    let allCoreMatched = true;
+    for (const qt of qCore) {
+      if (prodWords.some(pt => pt === qt)) {
+        exactHits++;
+      } else if (!prodWords.some(pt => tokenMatches(qt, pt))) {
+        allCoreMatched = false;
+        break;
+      }
+    }
+    if (!allCoreMatched) continue;
+
+    const formBonus = qForms.some(f => prodForms.has(f)) ? 10 : 0;
+    const score = exactHits * 20 + formBonus - Math.abs(prodWords.length - rawTokens.length);
+    scored.push({ product, score });
+  }
+
+  return scored.sort((a, b) => b.score - a.score || a.product.name.length - b.product.name.length || a.product.sku.localeCompare(b.product.sku))
+    .map(entry => entry.product);
+}
+
+export type ProductFlowConfig = Pick<Env, 'WHATSAPP_PRODUCT_FLOW_ID' | 'WHATSAPP_PRODUCT_FLOW_MODE'>;
+export type FlowProductOption = { id: string; title: string };
+
+const FLOW_INITIAL_SCREEN = 'PRODUCT_SELECT';
+const MAX_FLOW_OPTIONS = 20;
+const MAX_FLOW_OPTION_TITLE = 30;
+
+function flowOptionTitle(product: Pick<ProductCatalogItem, 'name' | 'classical_name'>): string {
+  const name = product.name.trim();
+  const classical = product.classical_name?.trim();
+  if (Array.from(name).length <= MAX_FLOW_OPTION_TITLE) return name;
+  if (classical && Array.from(classical).length <= MAX_FLOW_OPTION_TITLE) return classical;
+  return limit(name, MAX_FLOW_OPTION_TITLE);
+}
+
+export async function loadProductFlowOptions(
+  db: D1Database
+): Promise<{ siddha_options: FlowProductOption[]; ayurveda_options: FlowProductOption[]; error_message: string; has_error: boolean }> {
+  await ensureDatabaseAndCatalog(db);
+  const { results } = await db.prepare(`
+    SELECT sku, name, classical_name, category
+    FROM product_catalog
+    WHERE is_active = 1 AND stock_quantity > 0 AND LENGTH(sku) <= 160
+    ORDER BY CASE WHEN UPPER(sku) LIKE '%-CLA-%' THEN 0 ELSE 1 END, sku ASC
+  `).all<Pick<ProductCatalogItem, 'sku' | 'name' | 'classical_name' | 'category'>>();
+
+  const siddha_options: FlowProductOption[] = [];
+  const ayurveda_options: FlowProductOption[] = [];
+  for (const product of results ?? []) {
+    const sku = product.sku.toUpperCase();
+    const category = (product.category || '').toLowerCase();
+    const option: FlowProductOption = {
+      id: product.sku,
+      title: flowOptionTitle(product)
+    };
+    if (sku.startsWith('SID-') || category.includes('siddha')) {
+      if (siddha_options.length < MAX_FLOW_OPTIONS) siddha_options.push(option);
+    } else if (sku.startsWith('AYU-') || category.includes('ayurveda')) {
+      if (ayurveda_options.length < MAX_FLOW_OPTIONS) ayurveda_options.push(option);
+    }
+  }
+  return { siddha_options, ayurveda_options, error_message: '', has_error: false };
+}
+
+export async function buildProductMenu(
+  db: D1Database,
+  action: MenuAction,
+  flowConfig?: ProductFlowConfig
+): Promise<WhatsAppInteractive[]> {
   if (action.mode === 'custom_request') return [buttons(PRODUCT_NAME_PROMPT, [navigation[3]])];
 
   await ensureDatabaseAndCatalog(db);
   if (action.mode === 'requested_product') {
-    const term = action.product_name!.toLowerCase();
-    const product = await db.prepare(`
+    const { results: activeProducts } = await db.prepare(`
       SELECT * FROM product_catalog
-      WHERE is_active = 1 AND stock_quantity > 0
-        AND (LOWER(sku) = ?1 OR INSTR(LOWER(name), ?1) > 0 OR INSTR(LOWER(classical_name), ?1) > 0)
-      ORDER BY CASE
-        WHEN LOWER(sku) = ?1 THEN 0
-        WHEN LOWER(name) = ?1 OR LOWER(classical_name) = ?1 THEN 1
-        ELSE 2 END, name, sku
-      LIMIT 1
-    `).bind(term).first<ProductCatalogItem>();
-    const body = product
-      ? `${limit(product.name, 160)}\n${limit(price(product), 100)} (demo price)\n\nTo order, reply with the product name and quantity.`
-      : `“${limit(action.product_name!, 160)}” isn’t available in our demo catalog. You can try another name or browse the menu.`;
+      WHERE is_active = 1 AND stock_quantity > 0 AND LENGTH(sku) <= 160
+      ORDER BY name, sku
+    `).all<ProductCatalogItem>();
+    const product = matchCatalogProducts(action.product_name!, activeProducts ?? [])[0];
+    if (product) {
+      const body = `${limit(product.name, 160)}\n${limit(price(product), 100)} (demo price)\n\nTap “Add to order” to add 1 to your selection, or reply with the product name and quantity.`;
+      return [buttons(body, [
+        { id: `${PRODUCT_PREFIX}${product.sku}`, title: 'Add to order' },
+        navigation[3],
+        navigation[2]
+      ])];
+    }
+    const body = `“${limit(action.product_name!, 160)}” isn’t available in our demo catalog. You can try another name or browse the menu.`;
     return [buttons(body, [navigation[3], navigation[2]])];
   }
 
   const { results } = await db.prepare(`
     SELECT * FROM product_catalog
     WHERE is_active = 1 AND stock_quantity > 0 AND LENGTH(sku) <= 160
-      AND (sku LIKE 'SID-CLA-%' OR sku LIKE 'AYU-CLA-%')
-    ORDER BY CASE WHEN sku = 'AYU-CLA-006' THEN 0 ELSE 1 END, sku
+      AND (sku LIKE 'SID-CLA-%' OR sku LIKE 'AYU-CLA-%' OR sku LIKE 'AYU-PRO-%')
+    ORDER BY CASE
+      WHEN sku = 'AYU-CLA-006' THEN 0
+      WHEN sku = 'AYU-CLA-001' THEN 1
+      WHEN sku = 'AYU-CLA-003' THEN 2
+      WHEN sku LIKE 'AYU-PRO-%' THEN 3
+      ELSE 4 END, sku
   `).all<ProductCatalogItem>();
   const groups = [
-    { mode: 'siddha', title: 'Siddha Classics', prefix: 'SID-CLA-' },
-    { mode: 'ayurveda', title: 'Ayurveda Classics', prefix: 'AYU-CLA-' }
+    { mode: 'siddha', title: 'Siddha Classics', match: (product: ProductCatalogItem) => product.sku.startsWith('SID-CLA-') },
+    { mode: 'ayurveda', title: 'Ayurveda Classics', match: (product: ProductCatalogItem) => product.sku.startsWith('AYU-CLA-') || product.sku.startsWith('AYU-PRO-') }
   ];
   const maxRows = 10;
   const perSection = action.mode === 'full' ? maxRows / groups.length : maxRows;
   const sections = groups.filter(group => action.mode === 'full' || action.mode === group.mode).map(group => ({
     title: limit(group.title, 24),
-    rows: results.filter(product => product.sku.startsWith(group.prefix)).slice(0, perSection).map(product => ({
+    rows: results.filter(group.match).slice(0, perSection).map(product => ({
       id: `${PRODUCT_PREFIX}${product.sku}`,
       title: limit(product.classical_name && product.name.length > 24 ? product.classical_name : product.name, 24),
       description: limit(`${price(product)} · ${productForms[product.category] ?? 'Classical formulation'}`, 72)
     }))
   })).filter(section => section.rows.length > 0);
 
-  if (!sections.length) return [buttons(`No featured products are available in this category right now. ${REQUEST_HINT}`, [navigation[3], navigation[2]])];
-
-  return [{
+  const listLabel = action.mode === 'siddha'
+    ? 'featured Siddha products'
+    : action.mode === 'ayurveda'
+      ? 'featured Ayurveda products'
+      : 'featured Siddha & Ayurveda products';
+  const listMessage: WhatsAppInteractive = sections.length ? {
     type: 'list',
     header: { type: 'text', text: 'Vydy Product Menu' },
-    body: { text: `Browse Vydy’s featured products and demo prices. Select a product for details.\n\n${REQUEST_HINT}` },
+    body: { text: `Browse Vydy’s ${listLabel} and demo prices. Tap an item to add it to your selection, or reply with product names and quantities.\n\nYou can also type any product name to request it — we’ll show it if it’s available.` },
     footer: { text: 'Looking for something else? Type its name.' },
     action: { button: limit('View products', 20), sections }
-  }, ...(action.mode === 'full' ? [productMenuShortcuts()] : [])];
+  } : buttons(`No featured products are available in this category right now. ${REQUEST_HINT}`, [navigation[3], navigation[2]]);
+
+  if (action.mode !== 'full') return [listMessage];
+
+  const flowId = flowConfig?.WHATSAPP_PRODUCT_FLOW_ID?.trim();
+  if (flowId) {
+    const flowData = await loadProductFlowOptions(db);
+    if (flowData.siddha_options.length > 0 || flowData.ayurveda_options.length > 0) {
+      const flowMode = flowConfig?.WHATSAPP_PRODUCT_FLOW_MODE?.trim().toLowerCase() === 'draft' ? 'draft' : 'published';
+      return [{
+        type: 'flow',
+        header: { type: 'text', text: 'Vydy Product Menu' },
+        body: { text: `Select from our featured Siddha & Ayurveda products and quantities in one step, or reply with product names and quantities.\n\n${REQUEST_HINT}` },
+        footer: { text: 'Or reply with product names & quantities.' },
+        action: {
+          name: 'flow',
+          parameters: {
+            flow_message_version: '3',
+            flow_token: `vydy-product-${crypto.randomUUID()}`,
+            flow_id: flowId,
+            flow_cta: limit('Select products', 20),
+            mode: flowMode,
+            flow_action: 'navigate',
+            flow_action_payload: {
+              screen: FLOW_INITIAL_SCREEN,
+              data: flowData
+            }
+          }
+        }
+      }];
+    }
+  }
+
+  return [listMessage];
 }

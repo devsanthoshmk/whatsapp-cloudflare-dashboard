@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { Env, Customer, Message } from '../types.ts';
 import { R2ZeroBillingGuard } from '../services/r2-guard.ts';
 import { interactiveReply } from '../services/product-menu.ts';
+import { formatFlowReplyBody, parseNfmReply, type FlowSelection } from '../services/flow-reply.ts';
 
 export interface ParsedInboundMessage {
   wamid: string;
@@ -9,6 +10,7 @@ export interface ParsedInboundMessage {
   customerName: string | null;
   messageType: string;
   interactiveReply?: boolean;
+  flowReply?: FlowSelection;
   textBody: string | null;
   media: {
     /**
@@ -28,6 +30,7 @@ export interface ParsedInboundMessage {
 
 export interface ParsedStatusUpdate {
   wamid: string;
+  providerId?: string | null;
   status: string;
   errorCode?: string | null;
   errorMessage?: string | null;
@@ -366,6 +369,29 @@ async function safeDownloadMedia(
   }
 }
 
+function parseInteractiveMessage(msg: any): {
+  textBody: string | null;
+  interactiveReply: boolean;
+  flowReply?: FlowSelection;
+} {
+  if (msg?.interactive?.type === 'nfm_reply' && msg.interactive?.nfm_reply) {
+    const flowReply = parseNfmReply(msg.interactive.nfm_reply);
+    const fallback = typeof msg.interactive.nfm_reply?.body === 'string' && msg.interactive.nfm_reply.body.trim()
+      ? msg.interactive.nfm_reply.body.trim()
+      : 'Flow reply submitted';
+    return {
+      textBody: flowReply ? formatFlowReplyBody(flowReply, fallback) : fallback,
+      interactiveReply: true,
+      ...(flowReply ? { flowReply } : {})
+    };
+  }
+  const reply = interactiveReply(msg);
+  return {
+    textBody: reply?.title || null,
+    interactiveReply: Boolean(reply)
+  };
+}
+
 /**
  * Parses all inbound messages and status updates from Meta or YCloud payload.
  */
@@ -391,9 +417,14 @@ export function parseWebhookAllEvents(payload: any): {
 
       let media: ParsedInboundMessage['media'] = null;
       let textBody: string | null = null;
+      let isInteractiveReply = false;
+      let flowReply: FlowSelection | undefined;
 
       if (type === 'interactive') {
-        textBody = interactiveReply(msg)?.title || null;
+        const parsedInteractive = parseInteractiveMessage(msg);
+        textBody = parsedInteractive.textBody;
+        isInteractiveReply = parsedInteractive.interactiveReply;
+        flowReply = parsedInteractive.flowReply;
       } else if (type === 'text') {
         textBody = msg.text?.body || '';
       } else if (msg[type] && typeof msg[type] === 'object') {
@@ -415,7 +446,8 @@ export function parseWebhookAllEvents(payload: any): {
           customerName: name,
           messageType: type,
           textBody,
-          ...(type === 'interactive' && interactiveReply(msg) ? { interactiveReply: true } : {}),
+          ...(isInteractiveReply ? { interactiveReply: true } : {}),
+          ...(flowReply ? { flowReply } : {}),
           media,
           timestamp: sendTime,
           isAdReferral: isAd,
@@ -429,6 +461,7 @@ export function parseWebhookAllEvents(payload: any): {
       const s = payload.whatsappMessage;
       statuses.push({
         wamid: s.wamid || s.id,
+        providerId: s.id || null,
         status: s.status,
         errorCode: s.errorCode || s.errors?.[0]?.code || null,
         errorMessage: s.errorMessage || s.errors?.[0]?.message || null,
@@ -459,9 +492,14 @@ export function parseWebhookAllEvents(payload: any): {
 
                 let media: ParsedInboundMessage['media'] = null;
                 let textBody: string | null = null;
+                let isInteractiveReply = false;
+                let flowReply: FlowSelection | undefined;
 
                 if (type === 'interactive') {
-                  textBody = interactiveReply(msg)?.title || null;
+                  const parsedInteractive = parseInteractiveMessage(msg);
+                  textBody = parsedInteractive.textBody;
+                  isInteractiveReply = parsedInteractive.interactiveReply;
+                  flowReply = parsedInteractive.flowReply;
                 } else if (type === 'text') {
                   textBody = msg.text?.body || '';
                 } else if (msg[type] && typeof msg[type] === 'object') {
@@ -488,7 +526,8 @@ export function parseWebhookAllEvents(payload: any): {
                     customerName,
                     messageType: type,
                     textBody,
-                    ...(type === 'interactive' && interactiveReply(msg) ? { interactiveReply: true } : {}),
+                    ...(isInteractiveReply ? { interactiveReply: true } : {}),
+                    ...(flowReply ? { flowReply } : {}),
                     media,
                     timestamp,
                     isAdReferral: isAd,
@@ -799,10 +838,23 @@ export async function handleWebhookPost(c: Context<{ Bindings: Env }>) {
           UPDATE messages
           SET status = ?1, error_code = ?2, error_message = ?3
           WHERE id = ?4
-        `).bind(st.status, st.errorCode || null, st.errorMessage || null, st.wamid)
+             OR (?5 IS NOT NULL AND id = ?5)
+             OR (?6 IS NOT NULL AND id = (
+               SELECT provider_message_id FROM outbox WHERE id = ?6 AND provider_message_id IS NOT NULL LIMIT 1
+             ))
+             OR id IN (
+               SELECT provider_message_id FROM outbox
+               WHERE provider_message_id IS NOT NULL
+                 AND (
+                   provider_message_id = ?4
+                   OR (?5 IS NOT NULL AND provider_message_id = ?5)
+                   OR (json_valid(payload_json) AND json_extract(payload_json, '$.providerWamid') = ?4)
+                 )
+             )
+        `).bind(st.status, st.errorCode || null, st.errorMessage || null, st.wamid, st.providerId || null, st.externalId || null)
       );
 
-      // Reconcile outbox by externalId (correlation) or by provider_message_id
+      // Reconcile outbox by externalId (correlation) or by provider_message_id / providerWamid
       if (st.externalId) {
         statusStmts.push(
           db.prepare(`
@@ -813,11 +865,13 @@ export async function handleWebhookPost(c: Context<{ Bindings: Env }>) {
               ELSE status
             END,
             error_message = COALESCE(?2, error_message),
-            updated_at = ?3
+            updated_at = ?3,
+            payload_json = CASE WHEN json_valid(payload_json) AND ?5 LIKE 'wamid.%'
+              THEN json_set(payload_json, '$.providerWamid', ?5) ELSE payload_json END
             WHERE id = ?4
-          `).bind(st.status, st.errorMessage || null, now, st.externalId)
+          `).bind(st.status, st.errorMessage || null, now, st.externalId, st.wamid)
         );
-      } else if (st.wamid) {
+      } else if (st.wamid || st.providerId) {
         statusStmts.push(
           db.prepare(`
             UPDATE outbox
@@ -827,9 +881,13 @@ export async function handleWebhookPost(c: Context<{ Bindings: Env }>) {
               ELSE status
             END,
             error_message = COALESCE(?2, error_message),
-            updated_at = ?3
+            updated_at = ?3,
+            payload_json = CASE WHEN json_valid(payload_json) AND ?4 LIKE 'wamid.%'
+              THEN json_set(payload_json, '$.providerWamid', ?4) ELSE payload_json END
             WHERE provider_message_id = ?4
-          `).bind(st.status, st.errorMessage || null, now, st.wamid)
+               OR (?5 IS NOT NULL AND provider_message_id = ?5)
+               OR (json_valid(payload_json) AND json_extract(payload_json, '$.providerWamid') = ?4)
+          `).bind(st.status, st.errorMessage || null, now, st.wamid, st.providerId || null)
         );
       }
     }

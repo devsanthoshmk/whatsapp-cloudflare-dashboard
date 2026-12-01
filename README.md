@@ -135,12 +135,16 @@ The application reads settings from `wrangler.jsonc` variables and Cloudflare wo
 |---|---|---|---|
 | PHONE_NUMBER_ID | Variable | wrangler.jsonc | Meta WhatsApp phone number ID |
 | WABA_ID | Variable | wrangler.jsonc | Meta WhatsApp Business Account ID |
+| WHATSAPP_PRODUCT_FLOW_ID | Variable | wrangler.jsonc | Optional product-picker Flow ID; leave unset to use the list and cart only |
+| WHATSAPP_PRODUCT_FLOW_MODE | Variable | wrangler.jsonc | `published` (default) or `draft` for testing |
 | YCLOUD_API_KEY | Secret | Worker secret | API key for YCloud WhatsApp message delivery |
 | WEBHOOK_VERIFY_TOKEN | Secret | Worker secret | Shared token to verify Meta webhook subscriptions |
 | ADMIN_EMAIL | Secret | Worker secret | Primary administrator email address |
 | ADMIN_PASSWORD | Secret | Worker secret | Primary administrator dashboard password |
 | AUTH_SECRET | Secret | Worker secret | Minimum 32-character HMAC key for cookie session signing |
 | R2_PUBLIC_URL | Variable | Worker secret | Optional public CDN URL for media objects |
+
+To enable the native picker, upload `docs/whatsapp-product-flow.json` to WABA `1372244598006760`, configure YCloud to forward plain-JSON Flow data exchanges to `POST /whatsapp/flow`, and set the resulting Flow ID. The list picker remains available when the Flow is enabled. The exchange endpoint validates the selection; the inbound WhatsApp `nfm_reply` is what creates the order.
 
 ### Database tables
 The SQLite schema in `schema.sql` defines 8 tables:

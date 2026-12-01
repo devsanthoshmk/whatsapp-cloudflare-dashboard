@@ -2607,8 +2607,10 @@
           const interactive = payload?.interactive ?? payload?.whatsappMessage?.interactive;
           const action = interactive?.action;
           const labels = interactive?.type === 'button'
-            ? action.buttons.map(button => button.reply.title)
-            : action?.sections?.flatMap(section => section.rows.map(item => item.title)) || [];
+            ? (action?.buttons?.map(button => button?.reply?.title).filter(Boolean) || [])
+            : interactive?.type === 'flow'
+              ? (action?.parameters?.flow_cta ? [String(action.parameters.flow_cta)] : [])
+              : (action?.sections?.flatMap(section => section.rows?.map(item => item?.title) || []).filter(Boolean) || []);
           if (labels.length) {
             mediaHtml = `<div style="display:flex;flex-wrap:wrap;gap:0.25rem;margin-top:0.35rem">${labels.map(label =>
               `<span class="media-action-pill">${escapeHtml(label)}</span>`

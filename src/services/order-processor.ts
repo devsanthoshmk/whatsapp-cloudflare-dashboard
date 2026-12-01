@@ -1,15 +1,19 @@
-import type { Env, Message } from '../types.ts';
+import type { Env, Message, ProductCatalogItem } from '../types.ts';
 import { AIGatewayService, type BoundedExtractionInput, type MissingDraftSlot } from './ai-gateway.ts';
 import { CatalogValidationService } from './catalog-validation.ts';
 import { BillingEngine } from './billing.ts';
 import type { OutboxMessagePayload, WhatsAppInteractive } from './outbox.ts';
 import type { ExtractedItem, ValidatedOrderItem } from '../contracts/order.ts';
-import { addMenuIntro, buildProductMenu, classifyConversationalBatch, conversationalCard, hasOrderQuantity, isPureSymptomName, isQuantityAnswer, normalizeOrderText, orderQuantitiesInReply, productMenuShortcuts, splitOrderNegationClauses } from './product-menu.ts';
+import { addMenuIntro, buildProductMenu, cartActionFromReply, classifyConversationalBatch, conversationalCard, hasOrderQuantity, isPureSymptomName, isQuantityAnswer, matchCatalogProducts, normalizeOrderText, orderQuantitiesInReply, productMenuShortcuts, selectionCartButtons, splitOrderNegationClauses } from './product-menu.ts';
+import { ensureDatabaseAndCatalog } from './catalog-seed.ts';
+import { flowReplyFromPayload } from './flow-reply.ts';
+import { cartItemKey, catalogSelectionItem, selectionCartSummary, selectionQuantity, typedSelectionChanges } from './selection-cart.ts';
 import { hasReliefCue, safeReplyText, symptomReplyText, type ReplyOutcome } from './customer-reply.ts';
 import { measureStage, type StageLatency } from './stage-latency.ts';
 
 export type BatchOutcome = { success: boolean; orderId?: string; status: string; error?: string; outboxIds?: string[] };
 type ClarificationDraft = { id: string; batch_key: string; revision: number; notes: string | null; updated_at: number; missing_slots?: string };
+const SELECTION_CART_NOTES = 'WhatsApp selection cart (awaiting confirmation)';
 
 function draftSlots(questions: string[]): MissingDraftSlot[] {
   return questions.map(question => {
@@ -376,6 +380,7 @@ export class OrderProcessor {
     const terminalId = `evt_batch_terminal_${batchKey}`;
     let resumedDraftId: string | undefined;
     let expectedDraftUpdatedAt = 0;
+    let updatingSelectionCart = false;
     const replyIds = new Map<D1PreparedStatement, string>();
     const readTerminal = async (): Promise<BatchOutcome | undefined> => {
       const row = await measureStage(stages, 'd1ReadMs', () => db.prepare('SELECT details_json FROM admin_events WHERE cursor_id = ?1')
@@ -421,21 +426,30 @@ export class OrderProcessor {
               const conflictEventType = draftOrder.status === 'processing'
                 ? 'order.draft_conflict_processing'
                 : 'order.draft_conflict_resolved';
+              const conflictReply = updatingSelectionCart && draftOrder.status === 'clarification_needed'
+                ? reply(`out_selection_conflict_${batchKey}`, {
+                    type: 'text', text: 'Your selection changed before this action could be applied. Use the latest selection message to check the cart and try again.'
+                  })
+                : undefined;
+              const conflictOutboxIds = conflictReply ? [replyIds.get(conflictReply)!] : [];
               await db.batch([
                 db.prepare(`
                   INSERT OR IGNORE INTO admin_events (cursor_id, event_type, entity_type, entity_id, customer_wa_id, details_json, created_at)
                   VALUES (?1, ?2, 'order', ?3, ?4, ?5, ?6)
                 `).bind(
                   terminalId, conflictEventType, draftOrder.id, customerWaId,
-                  JSON.stringify({ terminalStatus: draftOrder.status, orderId: draftOrder.id, draftRaceLoser: true }),
+                  JSON.stringify({ terminalStatus: draftOrder.status, orderId: draftOrder.id,
+                    draftRaceLoser: true, outboxIds: conflictOutboxIds }),
                   now
                 ),
+                ...(conflictReply ? [conflictReply] : []),
                 db.prepare(`
                   UPDATE outbox SET status = 'cancelled', error_message = 'ACK_SUPPRESSED_FINAL_READY', updated_at = ?1
                   WHERE dedupe_key = ?2 AND status IN ('pending', 'failed')
                 `).bind(now, ackDedupeKey)
               ]);
-              return { success: true, orderId: draftOrder.id, status: draftOrder.status };
+              return { success: true, orderId: draftOrder.id, status: draftOrder.status,
+                ...(conflictOutboxIds.length ? { outboxIds: conflictOutboxIds } : {}) };
             }
           }
         }
@@ -526,7 +540,8 @@ export class OrderProcessor {
     }
 
     // 2. Validate mandatory environment configuration
-    if (!env.AUTH_SECRET) {
+    const authSecret = env.AUTH_SECRET;
+    if (!authSecret) {
       throw new Error('AUTH_SECRET is required on server for cryptographic bill security');
     }
 
@@ -614,9 +629,9 @@ export class OrderProcessor {
     }
 
     // 5. Fetch the actual message records
-    const messages = messageRows?.results;
+    const messages = messageRows?.results ?? [];
 
-    if (!messages || messages.length === 0) {
+    if (messages.length === 0) {
       if (existingOrderId) {
         await db.prepare("UPDATE orders SET status = 'failed', notes = 'No matching messages found for batch', updated_at = ?1 WHERE id = ?2").bind(now, existingOrderId).run();
       }
@@ -777,6 +792,196 @@ export class OrderProcessor {
     // Capture draft updated_at BEFORE repeatDraft or AI extraction so all draft-guarded writes share the snapshot.
     expectedDraftUpdatedAt = activeClarOrder?.updated_at ?? 0;
     const orderClauses = splitOrderNegationClauses(messages);
+    const selectionCart = activeClarOrder?.notes === SELECTION_CART_NOTES;
+    updatingSelectionCart = selectionCart;
+    const selectionActions = !existingOrderId && !mediaBuffers.length ? messages.flatMap(message => {
+      if (message.type !== 'interactive') return [];
+      const action = cartActionFromReply(message.raw_payload, message.id);
+      return action ? [action] : [];
+    }) : [];
+    const flowSelections = !existingOrderId && !mediaBuffers.length ? messages.flatMap(message => {
+      if (message.type !== 'interactive') return [];
+      const selection = flowReplyFromPayload(message.raw_payload, message.id);
+      return selection ? [selection] : [];
+    }) : [];
+    const selectionReply = (text: string) => commitTerminal('menu_handled', undefined, 'customer.selection_guidance', [
+      reply(`out_selection_${batchKey}`, { type: 'text', text })
+    ]);
+    const catalogForSelection = () => measureStage(stages, 'd1ReadMs', async () => {
+      await ensureDatabaseAndCatalog(db);
+      const { results } = await db.prepare('SELECT * FROM product_catalog WHERE is_active = 1 AND stock_quantity > 0')
+        .all<ProductCatalogItem>();
+      return new Map(results.map(product => [product.sku, product]));
+    });
+    const selectionGuard = () => db.prepare(`
+      INSERT INTO admin_events (cursor_id, event_type, entity_type, entity_id, customer_wa_id, details_json, created_at)
+      VALUES (?1, (SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM orders WHERE id = ?2 AND status = 'clarification_needed' AND updated_at = ?3
+      ) THEN 'order.draft_resolved' ELSE NULL END), 'order', ?2, ?4, '{}', ?5)
+    `).bind(`evt_draft_resolve_${resumedDraftId}_${expectedDraftUpdatedAt}`, resumedDraftId,
+      expectedDraftUpdatedAt, customerWaId, now);
+    const selectionSourceStatements = (orderId: string) => messages.map(message => db.prepare(`
+      INSERT OR IGNORE INTO order_messages (order_id, message_id, created_at) VALUES (?1, ?2, ?3)
+    `).bind(orderId, message.id, now));
+    const selectionMessages = (
+      items: ValidatedOrderItem[], products: Map<string, ProductCatalogItem>, intro: string, orderId: string, version = expectedDraftUpdatedAt
+    ) => {
+      const summary = selectionCartSummary(items, products);
+      const body = `${intro}\n\n${summary}`;
+      const interactive = selectionCartButtons(body.length <= 1024 ? body : `${intro}\n\nUse the buttons below to continue.`);
+      return [
+        ...(body.length > 1024 ? [reply(`out_selection_list_${batchKey}`, { type: 'text', text: summary, orderId })] : []),
+        reply(`out_clarification_${batchKey}`, { type: 'interactive', interactive, orderId, selectionCartVersion: version })
+      ];
+    };
+    const saveSelection = (items: ValidatedOrderItem[], products: Map<string, ProductCatalogItem>, intro: string) => {
+      resumedDraftId = selectionCart ? activeClarOrder!.id : undefined;
+      const id = resumedDraftId ?? `ord_cart_${crypto.randomUUID()}`;
+      const updated = Math.max(now, expectedDraftUpdatedAt + 1);
+      const statements = resumedDraftId ? [
+        selectionGuard(),
+        db.prepare(`UPDATE orders SET batch_key = ?1, updated_at = ?2
+          WHERE id = ?3 AND status = 'clarification_needed' AND updated_at = ?4`)
+          .bind(batchKey, updated, id, expectedDraftUpdatedAt),
+        db.prepare('DELETE FROM order_items WHERE order_id = ?1').bind(id)
+      ] : [db.prepare(`
+        INSERT INTO orders (id, customer_wa_id, batch_key, status, notes, created_at, updated_at)
+        VALUES (?1, ?2, ?3, (SELECT CASE WHEN NOT EXISTS (
+          SELECT 1 FROM orders WHERE customer_wa_id = ?2 AND status = 'clarification_needed'
+        ) THEN 'clarification_needed' ELSE NULL END), ?4, ?5, ?5)
+      `).bind(id, customerWaId, batchKey, SELECTION_CART_NOTES, updated)];
+      return commitTerminal('clarification_needed', id, 'order.selection_cart_updated', [
+        ...statements, ...itemStatements(id, items), ...selectionSourceStatements(id),
+        ...selectionMessages(items, products, intro, id, updated)
+      ], { cart: { version: 1, items: items.map(({ sku, name, quantity }) => ({ ...(sku ? { sku } : { name }), quantity })) }, draftUpdatedAt: updated });
+    };
+    if (selectionActions.length || flowSelections.length) {
+      if (activeClarOrder && !selectionCart) {
+        return selectionReply('Please resolve or cancel your earlier order clarification before starting a new selection.');
+      }
+      const mixedText = messages.some(message => message.type === 'text' && !POLITE_FILLER.test(message.body ?? ''));
+      if (selectionActions.length && (flowSelections.length || mixedText)) {
+        return selectionReply('No order was placed. Please send product changes separately, then tap Confirm Order when your selection is ready.');
+      }
+      const products = await catalogForSelection();
+      const refreshed = (items: ValidatedOrderItem[]) => items.map(item => {
+        if (!item.sku) return item;
+        const product = products.get(item.sku);
+        return product && catalogSelectionItem(product, item.quantity);
+      });
+      if (flowSelections.length) {
+        if (flowSelections.length > 1) return selectionReply('Please submit one product selection at a time. No order was placed.');
+        const [flow] = flowSelections;
+        if (flow.invalid) return selectionReply('We could not read all of your Flow selections. Please check the form and submit again. No order was placed.');
+        if (flow.skus.length > 30) return selectionReply('Please select no more than 30 different products per order.');
+        const quantities = new Map<string, unknown>();
+        const clarifications: string[] = [];
+        let unassignedQuantity = false;
+        if (typeof flow.quantities === 'string') {
+          const rawQuantities = flow.quantities.split(/[,;\n]/).map(part => part.trim()).filter(Boolean);
+          if (flow.skus.length === 1 && rawQuantities.length === 1 && isQuantityAnswer(rawQuantities[0])) {
+            quantities.set(flow.skus[0], rawQuantities.pop());
+          }
+          for (const clause of rawQuantities) {
+            const parsed = clause.match(/^(.+?)\s*[:=]\s*(.+)$/);
+            const product = parsed && flow.skus.map(sku => products.get(sku))
+              .find(item => item && [item.sku, item.name, item.classical_name].some(alias => alias?.toLowerCase() === parsed[1].trim().toLowerCase()));
+            if (!product || !parsed || quantities.has(product.sku)) {
+              unassignedQuantity = true;
+              continue;
+            }
+            quantities.set(product.sku, parsed[2]);
+          }
+        } else if (flow.quantities) {
+          for (const [sku, quantity] of Object.entries(flow.quantities)) {
+            if (!flow.skus.includes(sku)) unassignedQuantity = true;
+            else quantities.set(sku, quantity);
+          }
+        }
+        const items = new Map<string, ValidatedOrderItem>();
+        for (const sku of new Set(flow.skus)) {
+          const product = products.get(sku);
+          if (!product) {
+            clarifications.push(`Please confirm the product name for the unavailable selection "${sku}".`);
+            continue;
+          }
+          const qty = quantities.has(sku) ? selectionQuantity(quantities.get(sku), product) : unassignedQuantity ? undefined : 1;
+          const item = qty === undefined ? undefined : catalogSelectionItem(product, qty);
+          if (!qty || !item) clarifications.push(`Please confirm the quantity in catalog packs for "${product.name}".`);
+          if (item) items.set(sku, item);
+        }
+        if (unassignedQuantity) clarifications.push('Please confirm all quantities using the selected product names, for example “Triphala Churna: 2”.');
+        if (flow.extraRequest) clarifications.push('Please confirm the exact product name and quantity for your additional request.');
+        if (flow.notes || mixedText) clarifications.push('Please confirm whether your additional message changes the requested products or quantities.');
+        if (!items.size && !clarifications.length) return selectionReply('Please select at least one available product. No order was placed.');
+        if (selectionCart && clarifications.length) {
+          return selectionReply('Your list selection is still open and was not changed. Please confirm or clear it before resubmitting this Flow so we can clarify your request.');
+        }
+        return finishOrder({ items: [...items.values()], hasAmbiguities: clarifications.length > 0, clarifications },
+          undefined, undefined, 'WhatsApp Flow');
+      }
+
+      const items = new Map(verifiedItems.map(item => [cartItemKey(item), item]));
+      const lastAction = selectionActions.at(-1)!;
+      if (selectionActions.slice(0, -1).some(action => action.kind !== 'add')) {
+        return selectionReply('Please tap one Confirm Order or Clear selection button at a time.');
+      }
+      if (lastAction.kind !== 'add' && selectionCart && lastAction.contextId) {
+        const latest = await db.prepare(`
+          SELECT id FROM outbox
+          WHERE customer_wa_id = ?1 AND message_type = 'interactive'
+            AND (provider_message_id = ?2 OR json_extract(payload_json, '$.providerWamid') = ?2)
+            AND json_extract(payload_json, '$.orderId') = ?3
+            AND json_extract(payload_json, '$.selectionCartVersion') = ?4 LIMIT 1
+        `).bind(customerWaId, lastAction.contextId, activeClarOrder!.id, expectedDraftUpdatedAt).first();
+        if (!latest) {
+          return commitTerminal('menu_handled', undefined, 'customer.selection_guidance',
+            selectionMessages(verifiedItems, products, 'That button is from an earlier message. Use the buttons below for your current selection.', activeClarOrder!.id));
+        }
+      }
+      if (lastAction.kind === 'clear') {
+        if (selectionActions.length > 1) return selectionReply('Please tap Clear selection separately. Your selection was not changed.');
+        if (!selectionCart) return selectionReply('Your selection is already empty. No order was placed.');
+        resumedDraftId = activeClarOrder!.id;
+        const id = resumedDraftId;
+        return commitTerminal('cancelled', id, 'order.selection_cart_cleared', [
+          selectionGuard(),
+          db.prepare(`UPDATE orders SET status = 'cancelled', notes = ?1, updated_at = ?2
+            WHERE id = ?3 AND status = 'clarification_needed' AND updated_at = ?4`)
+            .bind('Customer cleared the selection cart.', Math.max(now, expectedDraftUpdatedAt + 1), id, expectedDraftUpdatedAt),
+          db.prepare('DELETE FROM order_items WHERE order_id = ?1').bind(id),
+          ...selectionSourceStatements(id),
+          reply(`out_selection_${batchKey}`, { type: 'text', orderId: id, text: 'Selection cleared. No order was placed.' })
+        ]);
+      }
+      let added: ProductCatalogItem | undefined;
+      for (const action of selectionActions) {
+        if (action.kind !== 'add') continue;
+        const product = products.get(action.sku);
+        const existingItem = product ? items.get(cartItemKey({ sku: product.sku, rawInputName: product.name, name: product.name })) : undefined;
+        const item = product && catalogSelectionItem(product, (existingItem?.quantity ?? 0) + 1);
+        if (!item) return selectionReply('That product or quantity is no longer available. Your selection was not changed.');
+        items.set(cartItemKey(item), item);
+        added = product;
+      }
+      if (items.size > 30) return selectionReply('Please select no more than 30 different products per order.');
+      if (lastAction.kind === 'confirm') {
+        if (added) return saveSelection([...items.values()], products, 'Selection updated. Check the list below before confirming.');
+        if (!items.size) return selectionReply('Your selection is empty. Choose a product before confirming.');
+        const current = refreshed([...items.values()]);
+        if (current.some(item => !item)) return selectionReply('A selected product is no longer available. Clear your selection and start again.');
+        resumedDraftId = selectionCart ? activeClarOrder!.id : undefined;
+        return finishOrder({ items: current.filter((item): item is ValidatedOrderItem => Boolean(item)), hasAmbiguities: false, clarifications: [] },
+          resumedDraftId, undefined, 'WhatsApp selection cart');
+      }
+      const addedItem = items.get(cartItemKey({ sku: added!.sku, rawInputName: added!.name, name: added!.name }))!;
+      return saveSelection([...items.values()], products,
+        `Added ${addedItem.name}\n₹${addedItem.unitPricePaise / 100} / ${added!.unit_measure} (demo price)`);
+    }
+    if (conversation.kind === 'menu' && (conversation.tap || selectionCart)) {
+      return sendMenu(await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, conversation.action, env)),
+        { mode: conversation.action.mode });
+    }
     const blanketNegation = orderClauses.blanket ||
       (orderClauses.mediaNegation && !orderClauses.affirmativeParts.length);
     const FORM_OR_PRICE = /\b(?:syrup|balm|oil|churna|chooranam|tailam|lehyam|legiyam|powder|tablets?|capsules?|drops|gel|cream|kwatham|arishtam|vati|rupees|rs\.?|inr|paise)\b|₹/i;
@@ -925,16 +1130,16 @@ export class OrderProcessor {
       const menu = result.menuMessages && result.menuAction?.mode === conversation.action.mode &&
         result.menuAction.product_name === conversation.action.product_name
         ? result.menuMessages
-        : addMenuIntro(await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, conversation.action)), copyFor('menu'));
+        : addMenuIntro(await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, conversation.action, env)), copyFor('menu'));
       return sendMenu(menu, { mode: conversation.action.mode });
     }
     const noOrderReply = () => reply(`out_other_${batchKey}`, {
       type: 'interactive',
       interactive: productMenuShortcuts(withFacts('No order was placed. To place an order, send the product name and quantity.', 'cancelled'))
     });
-    const handleDraftNegation = (): Promise<BatchOutcome> | null => {
+    const handleDraftNegation = async (): Promise<BatchOutcome | null> => {
       if (!activeClarOrder) return null;
-      const allQuestions = draftQuestionsList;
+      const allQuestions = selectionCart ? [] : draftQuestionsList;
       const isFullCancel = orderClauses.blanket || blanketDraftCancel;
       if (hasUnresolvedSingularPronounNegation && !isFullCancel) {
         resumedDraftId = activeClarOrder.id;
@@ -945,6 +1150,7 @@ export class OrderProcessor {
         const clarifyPrompt = itemList.length
           ? `Which item would you like to cancel (${itemList.join(', ')})? Reply "cancel" followed by the product name, or reply "cancel all".`
           : 'Which item would you like to cancel? Reply "cancel" followed by the product name, or reply "cancel all".';
+        if (selectionCart) return selectionReply(clarifyPrompt);
         const draftUpdatedAt = Math.max(now, expectedDraftUpdatedAt + 1);
         const canonicalNotes = `${clarifyPrompt}\n\n${draftQuestion}`;
         return commitTerminal('clarification_needed', activeClarOrder.id, 'order.clarification_requested', [
@@ -969,10 +1175,51 @@ export class OrderProcessor {
           reply(`out_clarification_${batchKey}`, { type: 'text', text: withFacts(clarifyPrompt) })
         ], { reason: clarifyPrompt, missingSlots, draftUpdatedAt, canonicalNotes });
       }
+      const matchesCartTarget = (
+        target: string,
+        item: ValidatedOrderItem,
+        currentItems: readonly ValidatedOrderItem[],
+        catalogList: readonly ProductCatalogItem[]
+      ): boolean => {
+        if (groundedProduct(target, item.rawInputName) || groundedProduct(target, item.name)) return true;
+        if (item.sku && target.trim().toLowerCase() === item.sku.toLowerCase()) return true;
+        if (item.sku) {
+          const matched = matchCatalogProducts(target, catalogList);
+          if (matched.length === 1 && matched[0].sku === item.sku) return true;
+        }
+        const tTokens = extractIdentityTokens(target);
+        const iTokens = extractIdentityTokens(`${item.name} ${item.rawInputName}`);
+        if (tTokens.core.length > 0 && tTokens.core.every(w => iTokens.core.some(iw => iw === w || (w.length >= 4 && iw.startsWith(w))))) {
+          const matchingCount = currentItems.filter(ci => {
+            const ciTok = extractIdentityTokens(`${ci.name} ${ci.rawInputName}`);
+            return tTokens.core.every(w => ciTok.core.some(iw => iw === w || (w.length >= 4 && iw.startsWith(w))));
+          }).length;
+          return matchingCount === 1;
+        }
+        return false;
+      };
+      const cartCatalogList = selectionCart && !isFullCancel ? [...(await catalogForSelection()).values()] : [];
+      const isCartNegatedItem = (item: ValidatedOrderItem) => {
+        if (isNegatedProduct(item.rawInputName) || isNegatedProduct(item.name)) return true;
+        if (!selectionCart) return false;
+        for (let i = resolvedOrdered.length - 1; i >= 0; i--) {
+          const clause = resolvedOrdered[i];
+          if (clause.kind === 'relative') continue;
+          if (clause.targets.some(target => matchesCartTarget(target, item, verifiedItems, cartCatalogList))) {
+            return clause.kind === 'negative';
+          }
+        }
+        return false;
+      };
       const removed = isFullCancel
         ? [...verifiedItems]
-        : verifiedItems.filter(item => isNegatedProduct(item.rawInputName) || isNegatedProduct(item.name));
+        : verifiedItems.filter(isCartNegatedItem);
       const remaining = verifiedItems.filter(item => !removed.includes(item));
+      if (selectionCart && !isFullCancel && remaining.length) {
+        if (!removed.length) return selectionReply('Please name the product to remove, or use Clear selection.');
+        return saveSelection(remaining, new Map(cartCatalogList.map(p => [p.sku, p])),
+          `Removed ${removed.map(item => item.name).join(', ')} from your selection.`);
+      }
       const remainingQuestions = isFullCancel
         ? []
         : allQuestions.filter(question => {
@@ -1029,7 +1276,7 @@ export class OrderProcessor {
     if (blanketNegation || blanketDraftCancel || conversation.kind === 'negated_order' ||
         (!existingOrderId && !mediaBuffers.length && orderClauses.negatedParts.length && !orderClauses.affirmativeParts.length)) {
       await extract({ replyContext: 'cancellation', menuPolicy: 'disabled' });
-      const handledDraft = !blanketNegation || orderClauses.blanket ? handleDraftNegation() : null;
+      const handledDraft = !blanketNegation || orderClauses.blanket ? await handleDraftNegation() : null;
       if (handledDraft) return handledDraft;
       const statements: D1PreparedStatement[] = [noOrderReply()];
       if (existingOrderId) statements.push(db.prepare(
@@ -1037,7 +1284,36 @@ export class OrderProcessor {
       ).bind(now, existingOrderId));
       return commitTerminal('other_handled', existingOrderId, 'customer.non_order_received', statements, { negatedOrder: true });
     }
+    const matchesSameProductName = (a: string, b: string): boolean => {
+      if (isPlaceholderItemName(a) || isPlaceholderItemName(b)) return false;
+      if (a.trim().toLowerCase() === b.trim().toLowerCase()) return true;
+      const aId = extractIdentityTokens(a);
+      const bId = extractIdentityTokens(b);
+      if (!aId.core.length || !bId.core.length) return false;
+      const sameCore = aId.core.every(w => bId.core.includes(w)) && bId.core.every(w => aId.core.includes(w));
+      const formConflict = Boolean(aId.forms.length && bId.forms.length && !aId.forms.some(f => bId.forms.includes(f)));
+      const strengthConflict = Boolean(aId.strengths.length && bId.strengths.length && !aId.strengths.some(s => bId.strengths.includes(s)));
+      return sameCore && !formConflict && !strengthConflict;
+    };
+    const draftSourceIds = new Set(clarSourceMessages.map(message => message.id));
+    const extractionHistory = activeClarOrder
+      ? recentContext.filter(message => !draftSourceIds.has(message.id) &&
+        !(message.direction === 'outbound' && /order clarification|please clarify/i.test(message.body ?? '')))
+      : recentContext;
     if (conversation.kind === 'greeting' || conversation.kind === 'acknowledgement') {
+      if (selectionCart) {
+        const note = conversation.kind === 'acknowledgement'
+          ? 'Got it! Tap Confirm Order when you’re ready, or reply with changes.'
+          : 'Hello! Your selection is ready — tap Confirm Order to place it, or reply with changes.';
+        return commitTerminal('menu_handled', undefined, 'customer.selection_guidance', [
+          reply(`out_clarification_${batchKey}`, {
+            type: 'interactive',
+            interactive: selectionCartButtons(note),
+            orderId: activeClarOrder!.id,
+            selectionCartVersion: expectedDraftUpdatedAt
+          })
+        ]);
+      }
       if (activeClarOrder) {
         await extract({ replyContext: 'clarification', menuPolicy: 'disabled' });
         return repeatDraft();
@@ -1048,6 +1324,166 @@ export class OrderProcessor {
         return sendMenu([conversationalCard('greeting', copyFor('greeting'))], { kind: 'greeting' });
       }
       return commitTerminal('other_handled', undefined, 'customer.acknowledged', []);
+    }
+
+    if (selectionCart && !mediaBuffers.length && messages.every(message => message.type === 'text')) {
+      const products = await catalogForSelection();
+      const productList = [...products.values()];
+      const text = messages.map(message => message.body ?? '').filter(body => !POLITE_FILLER.test(body)).join('\n');
+
+      let workingList = [...verifiedItems];
+      const removedNames: string[] = [];
+      let unmatchedRemoval = false;
+      if (orderClauses.negatedParts.length > 0) {
+        if (blanketNegation || blanketDraftCancel) {
+          removedNames.push(...workingList.map(i => i.name));
+          workingList = [];
+        } else {
+          const negativeClauses = resolvedOrdered.filter(c => c.kind === 'negative');
+          const toRemove = new Set<ValidatedOrderItem>();
+          for (const clause of negativeClauses) {
+            let matchedClause = false;
+            for (const item of workingList) {
+              if (clause.targets.some(target =>
+                groundedProduct(target, item.rawInputName) ||
+                groundedProduct(target, item.name) ||
+                (item.sku && target.trim().toLowerCase() === item.sku.toLowerCase()) ||
+                (item.sku && (() => { const m = matchCatalogProducts(target, productList); return m.length === 1 && m[0].sku === item.sku; })()) ||
+                (() => {
+                  const tTok = extractIdentityTokens(target);
+                  const iTok = extractIdentityTokens(`${item.name} ${item.rawInputName}`);
+                  if (!tTok.core.length) return false;
+                  if (!tTok.core.every(w => iTok.core.some(iw => iw === w || (w.length >= 4 && iw.startsWith(w))))) return false;
+                  return workingList.filter(ci => {
+                    const ciTok = extractIdentityTokens(`${ci.name} ${ci.rawInputName}`);
+                    return tTok.core.every(w => ciTok.core.some(iw => iw === w || (w.length >= 4 && iw.startsWith(w))));
+                  }).length === 1;
+                })()
+              )) {
+                toRemove.add(item);
+                matchedClause = true;
+              }
+            }
+            if (!matchedClause) unmatchedRemoval = true;
+          }
+          if (toRemove.size > 0) {
+            removedNames.push(...[...toRemove].map(i => i.name));
+            workingList = workingList.filter(item => !toRemove.has(item));
+          }
+        }
+      }
+
+      const affirmativeText = orderClauses.negatedParts.length > 0
+        ? orderClauses.ordered.filter(e => e.kind !== 'negative').map(e => e.text).join(', ')
+        : text;
+      const changes = affirmativeText.trim()
+        ? typedSelectionChanges(affirmativeText, productList, workingList)
+        : { items: workingList, last: undefined, touchedKeys: [], unresolvedClauses: [] };
+      if ('error' in changes) {
+        return commitTerminal('menu_handled', undefined, 'customer.selection_guidance',
+          selectionMessages(verifiedItems, products, changes.error, activeClarOrder!.id));
+      }
+
+      const workingMap = new Map(changes.items.map(item => [cartItemKey(item), item]));
+      let lastItem = changes.last;
+      if (changes.unresolvedClauses.length > 0) {
+        const extraction = await extract({ recentContext: extractionHistory, menuPolicy: 'disabled' });
+        if (extraction.symptomDetected) return sendSymptomReply(extraction.replyText);
+        if (extraction.requiresManualReview) {
+          return commitTerminal('menu_handled', undefined, 'customer.selection_guidance',
+            selectionMessages(verifiedItems, products, 'I could not identify that product right now. Please check the name or use the buttons below.', activeClarOrder!.id));
+        }
+        const currentById = new Map(messages.map(message => [message.id, message]));
+        const groundedExtracted = extraction.intent === 'order' ? extraction.items.filter(it => {
+          if (isPlaceholderItemName(it.rawName) || !Array.isArray(it.sourceMessageIds)) return false;
+          if (isNegatedProduct(it.rawName)) return false;
+          return it.sourceMessageIds.some(id => {
+            const msg = currentById.get(id);
+            if (!msg || msg.type !== 'text') return false;
+            return splitItemClauses(msg.body ?? '', it.rawName).some(c =>
+              groundedProduct(c, it.rawName) || mentionsProduct(c, it.rawName)
+            ) || isQuantityAnswer(msg.body ?? '');
+          });
+        }) : [];
+
+        if (!groundedExtracted.length && !changes.touchedKeys.length && !removedNames.length) {
+          const guidance = copyFor('enquiry') ?? 'Your selection was not changed. Tap Confirm Order when ready, or name products and quantities to update it.';
+          return commitTerminal('menu_handled', undefined, 'customer.selection_guidance',
+            selectionMessages(verifiedItems, products, guidance, activeClarOrder!.id));
+        }
+
+        const defaultDemoPricePaise = Number(env.DEMO_FALLBACK_PRICE_PAISE) || 10000;
+        const touchedSkus = new Set(changes.touchedKeys);
+        const toValidate = groundedExtracted.filter(it => {
+          const matchedCatalog = matchCatalogProducts(it.rawName, productList);
+          return !(matchedCatalog.length === 1 && touchedSkus.has(`sku:${matchedCatalog[0].sku}`));
+        });
+        if (toValidate.length > 0) {
+          const validation = await measureStage(stages, 'd1ReadMs', () =>
+            CatalogValidationService.validateItems(db, toValidate, defaultDemoPricePaise));
+          if (validation.hasAmbiguities) {
+            return commitTerminal('menu_handled', undefined, 'customer.selection_guidance',
+              selectionMessages(verifiedItems, products, validation.clarifications.join(' '), activeClarOrder!.id));
+          }
+          for (const vItem of validation.items) {
+            const existingEntry = [...workingMap.entries()].find(([, existing]) =>
+              (vItem.sku && existing.sku === vItem.sku) ||
+              matchesSameProductName(existing.rawInputName, vItem.rawInputName) ||
+              matchesSameProductName(existing.name, vItem.name)
+            );
+            if (existingEntry) {
+              const [existingKey, existingItem] = existingEntry;
+              const matchingClause = changes.unresolvedClauses.find(c =>
+                groundedProduct(c, vItem.rawInputName) || mentionsProduct(c, vItem.rawInputName)
+              ) ?? text;
+              const nextQty = isAdditiveClause(matchingClause) ? existingItem.quantity + vItem.quantity : vItem.quantity;
+              const unitPricePaise = !vItem.sku && vItem.priceSource === 'demo_fallback' && existingItem.priceSource === 'demo_estimate'
+                ? existingItem.unitPricePaise : vItem.unitPricePaise;
+              const priceSource = !vItem.sku && vItem.priceSource === 'demo_fallback' && existingItem.priceSource === 'demo_estimate'
+                ? existingItem.priceSource : vItem.priceSource;
+              const totalPaise = unitPricePaise * nextQty;
+              const taxPaise = vItem.gstRate === 0 ? 0 : Math.round(totalPaise * vItem.gstRate / (1 + vItem.gstRate));
+              const merged: ValidatedOrderItem = { ...vItem, unitPricePaise, priceSource, quantity: nextQty, totalPaise, taxPaise };
+              workingMap.delete(existingKey);
+              workingMap.set(cartItemKey(merged), merged);
+              lastItem = merged;
+            } else {
+              workingMap.set(cartItemKey(vItem), vItem);
+              lastItem = vItem;
+            }
+          }
+        }
+      }
+
+      if (unmatchedRemoval && !removedNames.length && !changes.touchedKeys.length && workingMap.size === verifiedItems.length) {
+        return selectionReply('Please name the product to remove, or use Clear selection.');
+      }
+      if (workingMap.size === 0) {
+        resumedDraftId = activeClarOrder!.id;
+        const id = resumedDraftId;
+        return commitTerminal('cancelled', id, 'order.selection_cart_cleared', [
+          selectionGuard(),
+          db.prepare(`UPDATE orders SET status = 'cancelled', notes = ?1, updated_at = ?2
+            WHERE id = ?3 AND status = 'clarification_needed' AND updated_at = ?4`)
+            .bind('Customer cleared the selection cart.', Math.max(now, expectedDraftUpdatedAt + 1), id, expectedDraftUpdatedAt),
+          db.prepare('DELETE FROM order_items WHERE order_id = ?1').bind(id),
+          ...selectionSourceStatements(id),
+          reply(`out_selection_${batchKey}`, { type: 'text', orderId: id, text: 'Selection cleared. No order was placed.' })
+        ]);
+      }
+      if (workingMap.size > 30) {
+        return commitTerminal('menu_handled', undefined, 'customer.selection_guidance',
+          selectionMessages(verifiedItems, products, 'Please select no more than 30 different products per order.', activeClarOrder!.id));
+      }
+      const intro = removedNames.length && lastItem
+        ? `Removed ${removedNames.join(', ')} and updated ${lastItem.name}.`
+        : removedNames.length
+          ? `Removed ${removedNames.join(', ')} from your selection.`
+          : `Updated ${lastItem?.name ?? 'your selection'}.`;
+      return saveSelection([...workingMap.values()], products, intro);
+    }
+    if (selectionCart) {
+      return selectionReply('Your existing selection was not changed. Use product names and quantities to update it, or tap Confirm Order or Clear selection.');
     }
 
     const currentText = messages.filter(message => message.type === 'text').map(message => message.body?.trim() || '').filter(Boolean);
@@ -1094,11 +1530,6 @@ export class OrderProcessor {
         (conversation.kind === 'purchase' && !currentText.every(t => isQuantityAnswer(t) || /^\b(?:make it|same (?:item|product)|that one)\b/i.test(t)))
       ) && currentText.some(text => /^[\p{L}\p{N}₹][\p{L}\p{N} ₹.,'’"()&+/-]{1,159}$/u.test(text)))
     ));
-    const draftSourceIds = new Set(clarSourceMessages.map(message => message.id));
-    const extractionHistory = activeClarOrder
-      ? recentContext.filter(message => !draftSourceIds.has(message.id) &&
-        !(message.direction === 'outbound' && /order clarification|please clarify/i.test(message.body ?? '')))
-      : recentContext;
     const menuDisabled = Boolean(existingOrderId || activeClarOrder || conversation.kind === 'purchase');
 
     // If the draft asks for a product name (identity question) and the reply has no explicit
@@ -1140,12 +1571,12 @@ export class OrderProcessor {
       return sendMenu(extraction.menuMessages, { mode: extraction.menuAction?.mode });
     }
     if (extraction.menuAction) {
-      const menu = await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, extraction.menuAction!));
+      const menu = await measureStage(stages, 'd1ReadMs', () => buildProductMenu(db, extraction.menuAction!, env));
       return sendMenu(addMenuIntro(menu, copyFor('menu')), { mode: extraction.menuAction.mode });
     }
     if (extraction.intent !== 'order' || !extraction.items.length) {
       if (activeClarOrder && orderClauses.negatedParts.length > 0) {
-        const handledDraft = handleDraftNegation();
+        const handledDraft = await handleDraftNegation();
         if (handledDraft) return handledDraft;
       }
       if (likelyDraftAnswer && activeClarOrder) return repeatDraft();
@@ -1166,17 +1597,6 @@ export class OrderProcessor {
     // Accept only evidence actually supplied to the extractor.
     const validMessageIds = new Set([...messages, ...extractionHistory, ...(likelyDraftAnswer ? clarSourceMessages : [])].map(m => m.id));
     const currentById = new Map(messages.map(message => [message.id, message]));
-    const matchesSameProductName = (a: string, b: string): boolean => {
-      if (isPlaceholderItemName(a) || isPlaceholderItemName(b)) return false;
-      if (a.trim().toLowerCase() === b.trim().toLowerCase()) return true;
-      const aId = extractIdentityTokens(a);
-      const bId = extractIdentityTokens(b);
-      if (!aId.core.length || !bId.core.length) return false;
-      const sameCore = aId.core.every(w => bId.core.includes(w)) && bId.core.every(w => aId.core.includes(w));
-      const formConflict = Boolean(aId.forms.length && bId.forms.length && !aId.forms.some(f => bId.forms.includes(f)));
-      const strengthConflict = Boolean(aId.strengths.length && bId.strengths.length && !aId.strengths.some(s => bId.strengths.includes(s)));
-      return sameCore && !formConflict && !strengthConflict;
-    };
     const findMatchingVerifiedItem = (rawName: string): ValidatedOrderItem | undefined => {
       const lower = rawName.trim().toLowerCase();
       const exact = verifiedNonPlaceholderItems.find(
@@ -1365,7 +1785,7 @@ export class OrderProcessor {
         !isItemVetoedByText(vi.rawInputName) && !isItemVetoedByText(vi.name)
       );
       if (!extraction.items.length && orderClauses.negatedParts.length > 0) {
-        const handledDraft = handleDraftNegation();
+        const handledDraft = await handleDraftNegation();
         if (handledDraft) return handledDraft;
       }
       if (!textConflictQuestions.length && !extraction.items.length && (!activeClarOrder || !likelyDraftAnswer || !activeVerifiedItems.length)) {
@@ -1702,13 +2122,24 @@ export class OrderProcessor {
         });
       }
     }
-    const itemStatements = (orderId: string) => validation.items.map(item => db.prepare(`
+    return finishOrder(validation, targetOrderId, extraction.replyClosing);
+
+    function itemStatements(orderId: string, items: ValidatedOrderItem[]) {
+      return items.map(item => db.prepare(`
       INSERT INTO order_items (
         id, order_id, sku, name, raw_input_name, quantity, unit_price_paise, tax_paise, total_paise,
         price_source, hsn_code, gst_rate, created_at
       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
     `).bind(`item_${crypto.randomUUID()}`, orderId, item.sku || null, item.name, item.rawInputName, item.quantity,
       item.unitPricePaise, item.taxPaise, item.totalPaise, item.priceSource, item.hsnCode || null, item.gstRate, now));
+    }
+
+    async function finishOrder(
+      validation: { hasAmbiguities: boolean; clarifications: string[]; items: ValidatedOrderItem[] },
+      targetOrderId?: string,
+      closing?: string,
+      orderOrigin = 'AI extraction'
+    ): Promise<BatchOutcome> {
 
     // 15. Handle Ambiguities / Missing Quantities
     if (validation.hasAmbiguities) {
@@ -1749,7 +2180,7 @@ export class OrderProcessor {
         `).bind(orderId, customerWaId, batchKey, validation.clarifications.join('; '), now));
       }
       if (targetOrderId) batchStmts.push(db.prepare('DELETE FROM order_items WHERE order_id = ?1').bind(orderId));
-      batchStmts.push(...itemStatements(orderId));
+      batchStmts.push(...itemStatements(orderId, validation.items));
 
       for (const m of messages) {
         batchStmts.push(db.prepare('INSERT OR IGNORE INTO order_messages (order_id, message_id, created_at) VALUES (?1, ?2, ?3)').bind(orderId, m.id, now));
@@ -1785,7 +2216,7 @@ export class OrderProcessor {
     }
     const safeNow = resumedDraftId ? Math.max(now, expectedDraftUpdatedAt + 1) : now;
 
-    const derivedBillToken = await deriveBillToken(env.AUTH_SECRET, orderId, revision);
+    const derivedBillToken = await deriveBillToken(authSecret!, orderId, revision);
     const tokenHash = await sha256Hex(derivedBillToken);
     const invoiceNumber = BillingEngine.generateInvoiceNumber();
     const billExpiresAt = now + 30 * 86400; // 30 days
@@ -1800,7 +2231,7 @@ export class OrderProcessor {
       billUrl,
       'placed',
       copyFor('placed'),
-      safeReplyText(extraction.replyClosing, 'placed')
+      safeReplyText(closing, 'placed')
     );
 
     const billSnapshot = {
@@ -1859,7 +2290,7 @@ export class OrderProcessor {
         batchKey, revision,
         calculation.subtotal_paise, calculation.tax_paise, calculation.discount_paise,
         calculation.shipping_paise, calculation.grand_total_paise,
-        'Automated demo order placed via AI extraction', safeNow,
+        `Automated demo order placed via ${orderOrigin}`, safeNow,
         orderId, expectedDraftUpdatedAt
       ));
     } else {
@@ -1884,11 +2315,11 @@ export class OrderProcessor {
         orderId, customerWaId, batchKey, revision,
         calculation.subtotal_paise, calculation.tax_paise, calculation.discount_paise,
         calculation.shipping_paise, calculation.grand_total_paise,
-        'Automated demo order placed via AI extraction', safeNow
+        `Automated demo order placed via ${orderOrigin}`, safeNow
       ));
     }
 
-    batchStatements.push(...itemStatements(orderId));
+    batchStatements.push(...itemStatements(orderId, validation.items));
 
     // Order Messages Join
     for (const msg of messages) {
@@ -1971,6 +2402,7 @@ export class OrderProcessor {
       totalPaise: calculation.grand_total_paise,
       hasDemoPricing: validation.items.some(it => it.priceSource !== 'catalog')
     });
+    }
   }
 
   static async logAdminEvent(

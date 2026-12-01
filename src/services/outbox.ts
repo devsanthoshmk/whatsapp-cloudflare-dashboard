@@ -1,5 +1,19 @@
 import type { Env, Customer } from '../types.ts';
 
+export type WhatsAppFlowActionParameters = {
+  flow_message_version: string;
+  flow_token?: string;
+  flow_id?: string;
+  flow_name?: string;
+  flow_cta: string;
+  mode?: 'draft' | 'published';
+  flow_action?: 'navigate' | 'data_exchange';
+  flow_action_payload?: {
+    screen?: string;
+    data?: Record<string, unknown>;
+  };
+};
+
 export type WhatsAppInteractive = {
   header?: { type: 'text'; text: string };
   body: { text: string };
@@ -13,6 +27,12 @@ export type WhatsAppInteractive = {
     button: string;
     sections: Array<{ title: string; rows: Array<{ id: string; title: string; description?: string }> }>;
   };
+} | {
+  type: 'flow';
+  action: {
+    name: 'flow';
+    parameters: WhatsAppFlowActionParameters;
+  };
 });
 
 export interface OutboxMessagePayload {
@@ -24,6 +44,8 @@ export interface OutboxMessagePayload {
   mediaUrl?: string;
   mediaFilename?: string;
   caption?: string;
+  /** Internal correlation for replies to a specific selection summary. Never sent to YCloud. */
+  selectionCartVersion?: number;
   /**
    * Set to true by the outbox service when this entry was dispatched in mock mode.
    * Stored back into payload_json so the admin API can surface it without schema changes.
@@ -105,13 +127,16 @@ function finalStateForOrder(identifier: string, createdAt: string, revision: str
         OR key_prefix IN ('out_placed_' || ${orderId} || '_rev',
           'out_review_retry_' || ${orderId} || '_rev', 'out_clarification_retry_' || ${orderId} || '_rev',
           'out_clar_retry_' || ${orderId} || '_rev', 'out_enquiry_retry_' || ${orderId} || '_rev',
-          'out_other_retry_' || ${orderId} || '_rev', 'out_menu_retry_' || ${orderId} || '_rev')
+          'out_other_retry_' || ${orderId} || '_rev', 'out_menu_retry_' || ${orderId} || '_rev',
+          'out_selection_retry_' || ${orderId} || '_rev', 'out_selection_list_retry_' || ${orderId} || '_rev')
         OR dedupe_key IN ('out_review_retry_' || ${orderId}, 'out_clarification_retry_' || ${orderId},
           'out_clar_retry_' || ${orderId}, 'out_enquiry_retry_' || ${orderId},
-          'out_other_retry_' || ${orderId}, 'out_menu_retry_' || ${orderId}))
+          'out_other_retry_' || ${orderId}, 'out_menu_retry_' || ${orderId},
+          'out_selection_retry_' || ${orderId}, 'out_selection_list_retry_' || ${orderId}))
       AND (dedupe_key GLOB 'out_placed_*' OR dedupe_key GLOB 'out_clarification_*'
         OR dedupe_key GLOB 'out_clar_*' OR dedupe_key GLOB 'out_review_*'
         OR dedupe_key GLOB 'out_enquiry_*' OR dedupe_key GLOB 'out_menu_*'
+        OR dedupe_key GLOB 'out_selection_*'
         OR dedupe_key GLOB '*_menu_[0-9]*' OR dedupe_key GLOB 'out_other_*')
       AND COALESCE((
         WITH RECURSIVE revision_tokens(tail, position) AS (
@@ -143,7 +168,7 @@ async function hasFinalReplyForAckBatch(db: D1Database, ackBatchKey: string, rec
   const row = await db.prepare(`
     SELECT id FROM admin_events WHERE cursor_id = ?1 AND customer_wa_id = ?12
     UNION ALL SELECT id FROM outbox WHERE customer_wa_id = ?12 AND (
-      dedupe_key IN (?2, ?3, ?4, ?5, ?6, ?7)
+      dedupe_key IN (?2, ?3, ?4, ?5, ?6, ?7, ?14, ?15, ?16)
       OR dedupe_key IN (SELECT 'out_placed_' || id || '_rev' || revision FROM orders
         WHERE customer_wa_id = ?12 AND (batch_key = ?8 OR id = ?8))
     )
@@ -158,7 +183,10 @@ async function hasFinalReplyForAckBatch(db: D1Database, ackBatchKey: string, rec
     `out_enquiry_${ackBatchKey}`,
     `out_other_${ackBatchKey}`,
     `${ackBatchKey}_menu_0`,
-    ackBatchKey, retry.orderId, record.created_at, retry.revision, record.customer_wa_id, linkedOrderId(record)
+    ackBatchKey, retry.orderId, record.created_at, retry.revision, record.customer_wa_id, linkedOrderId(record),
+    `out_selection_${ackBatchKey}`,
+    `out_selection_list_${ackBatchKey}`,
+    `out_selection_conflict_${ackBatchKey}`
   ).first();
   return Boolean(row);
 }
@@ -314,14 +342,17 @@ async function dispatchRecord(
     if (providerRes.ok) {
       const providerId = data.whatsappMessage?.id || data.id || `ycloud_${record.id}`;
 
+      const providerWamid = data.whatsappMessage?.wamid || data.wamid || null;
+
       // Provider has accepted the message ('accepted' status in messages table).
       // Delivery status ('delivered', 'read') arrives later via status webhooks.
       await db.batch([
         db.prepare(`
           UPDATE outbox
-          SET status = 'sent', provider_message_id = ?1, updated_at = ?2
+          SET status = 'sent', provider_message_id = ?1, updated_at = ?2,
+            payload_json = CASE WHEN ?4 IS NOT NULL AND json_valid(payload_json) THEN json_set(payload_json, '$.providerWamid', ?4) ELSE payload_json END
           WHERE id = ?3
-        `).bind(providerId, now, record.id),
+        `).bind(providerId, now, record.id, providerWamid),
 
         db.prepare(`
           INSERT OR IGNORE INTO messages (
@@ -411,7 +442,7 @@ export class OutboxService {
             SELECT ?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6, ?6
             WHERE NOT EXISTS (
               SELECT 1 FROM outbox WHERE customer_wa_id = ?3 AND (
-                dedupe_key IN (?7, ?8, ?9, ?10, ?11, ?12)
+                dedupe_key IN (?7, ?8, ?9, ?10, ?11, ?12, ?18, ?19, ?20)
                 OR dedupe_key IN (SELECT 'out_placed_' || id || '_rev' || revision FROM orders
                   WHERE customer_wa_id = ?3 AND (batch_key = ?13 OR id = ?13))
               )
@@ -441,7 +472,10 @@ export class OutboxService {
             retryBatchIdentity(entry.ackGuard.batchKey).orderId,
             `evt_batch_terminal_${entry.ackGuard.batchKey}`,
             retryBatchIdentity(entry.ackGuard.batchKey).revision,
-            entry.ackGuard.existingOrderId ?? null
+            entry.ackGuard.existingOrderId ?? null,
+            `out_selection_${entry.ackGuard.batchKey}`,
+            `out_selection_list_${entry.ackGuard.batchKey}`,
+            `out_selection_conflict_${entry.ackGuard.batchKey}`
           ).run()
         : await db.prepare(`
             INSERT INTO outbox (

@@ -11,7 +11,7 @@ import { OrderProcessor } from '../src/services/order-processor.ts';
 import { OutboxService } from '../src/services/outbox.ts';
 import { classifyConversationalBatch, inferMenuActionFromMessages, normalizeOrderText, orderQuantitiesInReply, PRODUCT_NAME_PROMPT, splitOrderNegationClauses } from '../src/services/product-menu.ts';
 import { hasReliefCue, safeReplyText } from '../src/services/customer-reply.ts';
-import { parseWebhookAllEvents } from '../src/handlers/webhook.ts';
+import { handleWebhookPost, parseWebhookAllEvents } from '../src/handlers/webhook.ts';
 
 test('an omitted item remains unresolved on follow-up until confirmed or explicitly removed', async t => {
   const { sqlite, env } = setup(t);
@@ -210,11 +210,12 @@ test('catalog backfills missing rows once per binding, including concurrent call
   assert.equal(sqlite.prepare("SELECT hsn_code FROM product_catalog WHERE sku = 'SID-CLA-001'").get().hsn_code, '3004 90 13');
 });
 
-test('tool previews or enqueues a WhatsApp menu within its list and button limits', async t => {
+test('tool previews or enqueues a single WhatsApp menu within its list and button limits and includes AYU-PRO', async t => {
   const { sqlite, env } = setup(t);
   const preview = await AIToolRegistry.execute(toolName, {}, env);
   assert.equal(preview.success, true, preview.error?.message);
-  const [list, buttons] = preview.result.messages.map(message => message.interactive);
+  assert.equal(preview.result.messages.length, 1, 'full browse sends one crisp list message');
+  const [list] = preview.result.messages.map(message => message.interactive);
   assert.equal(list.type, 'list');
   assert.deepEqual(list.action.sections.map(section => section.title), ['Siddha Classics', 'Ayurveda Classics']);
   assert.equal(list.action.button.length <= 20, true);
@@ -228,10 +229,10 @@ test('tool previews or enqueues a WhatsApp menu within its list and button limit
   for (const title of ['Kabasura Kudineer', 'Nilavembu Kudineer', 'Amukkara Chooranam', 'Thippili Rasayanam', 'Nellikai Legiyam', 'Triphala Churna', 'Brahmi Vati', 'Chyawanprash Awaleha']) {
     assert.ok(rows.some(row => row.title === title), title);
   }
+  assert.ok(rows.some(row => row.id.startsWith('vydy:product:AYU-PRO-')), 'featured list must include AYU-PRO-*');
+  assert.match(list.body.text, /featured Siddha & Ayurveda products/i);
+  assert.doesNotMatch(list.body.text, /full range/i);
   assert.match(list.body.text, /type any product name.*if it’s available/);
-  assert.equal(buttons.type, 'button');
-  assert.deepEqual(buttons.action.buttons.map(button => button.reply.title), ['Siddha Classics', 'Ayurveda Classics', 'Request a Product']);
-  assert.ok(buttons.action.buttons.every(button => button.reply.title.length <= 20));
   assert.deepEqual(preview.result.outboxIds, []);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0);
   const app = new Hono();
@@ -243,9 +244,9 @@ test('tool previews or enqueues a WhatsApp menu within its list and button limit
   }, env);
   assert.equal(response.status, 200);
   const queued = await response.json();
-  assert.equal(queued.result.outboxIds.length, 2);
+  assert.equal(queued.result.outboxIds.length, 1);
   assert.equal(queued.result.messages[0].to, customer);
-  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 2);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 1);
   assert.equal((await AIToolRegistry.execute(toolName, { enqueue: true }, env)).success, false);
 });
 
@@ -261,12 +262,19 @@ test('focused tool modes prompt for names and show only products available in th
     assert.equal(list.action.sections.length, 1);
     assert.equal(list.action.sections[0].title, title);
     assert.equal(list.action.sections[0].rows.length, total);
+    if (mode === 'ayurveda') {
+      assert.ok(list.action.sections[0].rows.some(r => r.id.startsWith('vydy:product:AYU-PRO-')), 'ayurveda list includes AYU-PRO-*');
+    }
   }
   assert.match((await invoke({ mode: 'custom_request' })).body.text, /Type the product name/);
   const available = await invoke({ mode: 'requested_product', product_name: 'Kabasura Kudineer' });
   assert.match(available.body.text, /Kabasura Kudineer Chooranam\n₹160 \/ 100g \(demo price\)/);
   assert.match(available.body.text, /reply with the product name and quantity/);
-  assert.ok(available.action.buttons.some(button => button.reply.title === 'Browse Products'));
+  assert.deepEqual(available.action.buttons.map(b => b.reply), [
+    { id: 'vydy:product:SID-CLA-001', title: 'Add to order' },
+    { id: 'vydy:menu:full', title: 'Browse Products' },
+    { id: 'vydy:menu:request', title: 'Request a Product' }
+  ]);
   sqlite.exec("UPDATE product_catalog SET stock_quantity = 0 WHERE sku = 'SID-CLA-001'");
   for (const product_name of ['Kabasura Kudineer', 'Unknown Product', '%']) {
     const unavailable = await invoke({ mode: 'requested_product', product_name });
@@ -309,7 +317,7 @@ for (const type of ['gemini', 'openai']) {
     const input = body => ({ customerWaId: customer, messages: [{ id: 'ask', direction: 'inbound', type: 'text', body }] });
     const extracted = await AIGatewayService.extract(env, input('Could you let me look through the stock range?'));
     assert.equal(calls, 1);
-    assert.equal(extracted.menuMessages.length, 2);
+    assert.equal(extracted.menuMessages.length, 1);
     assert.ok(extracted.menuMessages[0].body.text.startsWith(replyText));
     assert.equal(extracted.menuMessages[0].type, 'list');
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 0, 'model execution must not enqueue');
@@ -342,7 +350,7 @@ test('explicit menu questions get a menu when no model provider is available', a
   });
   assert.equal(result.intent, 'enquiry');
   assert.equal(result.requiresManualReview, undefined);
-  assert.deepEqual(result.menuMessages.map(message => message.type), ['list', 'button']);
+  assert.deepEqual(result.menuMessages.map(message => message.type), ['list']);
 });
 
 test('one Workers AI pass writes dynamic greetings, enquiries, and catalog card introductions', async t => {
@@ -642,8 +650,8 @@ test('greeting, symptom and tap batches keep safe fallbacks when inference fails
       { id: 'vydy:menu:request', title: 'Request a Product' }
     ]);
   }
-  assert.deepEqual(messages('tap').map(message => message.type), ['list', 'button']);
-  assert.equal(model.mock.callCount(), 4);
+  assert.deepEqual(messages('tap').map(message => message.type), ['list']);
+  assert.equal(model.mock.callCount(), 3, 'deterministic tap must skip AI extraction completely');
   assert.equal(network.mock.callCount(), 0);
   assert.equal(sqlite.prepare('SELECT count(*) AS n FROM orders').get().n, 0);
   assert.equal(sqlite.prepare("SELECT count(*) AS n FROM outbox WHERE dedupe_key LIKE 'out_review%'").get().n, 0);
@@ -719,7 +727,7 @@ test('Workers AI JSON uses menuAction when present and infers it from enquiries 
   modelResult = { ...enquiry, menuAction: { mode: 'product' } };
   assert.equal((await extract('Could I see your range?')).menuAction.mode, 'full');
   modelResult = enquiry;
-  assert.deepEqual((await extract('What else do you have?', 'Now')).menuMessages.map(item => item.type), ['list', 'button']);
+  assert.deepEqual((await extract('What else do you have?', 'Now')).menuMessages.map(item => item.type), ['list']);
   assert.match((await extract('do you have Ashwagandha?')).menuMessages[0].body.text, /Ashwagandhadi Lehyam/);
   assert.equal(calls, 4, 'each enquiry gets one generation');
   const order = { intent: 'order', items: [
@@ -756,7 +764,7 @@ test('Gemini uses prose in the same menu tool response without a follow-up', asy
   assert.equal(workersCalls, 0);
   assert.equal(result.intent, 'enquiry');
   assert.deepEqual(result.menuAction, { mode: 'full' });
-  assert.deepEqual(result.menuMessages.map(item => item.type), ['list', 'button']);
+  assert.deepEqual(result.menuMessages.map(item => item.type), ['list']);
   assert.match(result.menuMessages[0].body.text, /^Here is the Vydy menu\./);
 });
 
@@ -783,7 +791,7 @@ test('order processing queues shortcuts for general enquiries and resolves clear
   const other = sqlite.prepare("SELECT payload_json FROM outbox WHERE dedupe_key = 'out_other_unclear'").get();
   assert.match(JSON.parse(other.payload_json).interactive.body.text, /^To place an order/);
   assert.equal(model.mock.callCount(), 4);
-  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 6);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM outbox WHERE message_type = 'interactive'").get().n, 4);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM orders').get().n, 0);
 });
 
@@ -805,23 +813,20 @@ test('menu question, taps and typed availability run through extraction, outbox 
   assert.equal(modelCalls, 1);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM admin_events WHERE event_type = 'customer.product_menu_queued'").get().n, 1);
   const firstEntries = entries('batch_first');
-  assert.deepEqual(firstEntries.map(row => row.dedupe_key), ['batch_first_menu_0', 'batch_first_menu_1']);
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 2, 'no generic consultation reply');
+  assert.deepEqual(firstEntries.map(row => row.dedupe_key), ['batch_first_menu_0']);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1, 'no generic consultation reply');
   const beforeMock = network.mock.callCount();
-  assert.equal((await OutboxService.processPending(env.DB, env)).sent, 2);
+  assert.equal((await OutboxService.processPending(env.DB, env)).sent, 1);
   assert.equal(network.mock.callCount(), beforeMock);
   const dispatchOrder = sqlite.prepare("SELECT raw_payload FROM messages WHERE direction = 'outbound' ORDER BY rowid").all();
-  assert.deepEqual(dispatchOrder.map(row => JSON.parse(row.raw_payload).interactive.type), ['list', 'button']);
+  assert.deepEqual(dispatchOrder.map(row => JSON.parse(row.raw_payload).interactive.type), ['list']);
   const sent = sqlite.prepare("SELECT * FROM messages WHERE id = ?").get(`mock_out_${firstEntries[0].id}`);
   assert.match(sent.body, /demo prices/);
   assert.equal(JSON.parse(sent.raw_payload).mock, true);
 
-  const list = JSON.parse(firstEntries[0].payload_json).interactive;
-  const navigation = JSON.parse(firstEntries[1].payload_json).interactive.action.buttons;
   for (const [batch, factory, replyType, reply] of [
-    ['focused', ycloudReply, 'button_reply', navigation[0].reply],
-    ['details', metaReply, 'list_reply', list.action.sections[0].rows[0]],
-    ['custom', ycloudReply, 'button_reply', navigation[2].reply]
+    ['focused', ycloudReply, 'button_reply', { id: 'vydy:menu:siddha', title: 'Siddha Classics' }],
+    ['custom', ycloudReply, 'button_reply', { id: 'vydy:menu:request', title: 'Request a Product' }]
   ]) {
     const { messages: [message] } = parseWebhookAllEvents(factory(batch, replyType, reply));
     seedInput(sqlite, message.wamid, message.textBody, message.messageType, message.rawPayload, initial + 1);
@@ -829,9 +834,8 @@ test('menu question, taps and typed availability run through extraction, outbox 
     assert.equal(entries(batch).length, 1);
     if (batch !== 'custom') await OutboxService.processCustomerIds(env.DB, env, customer, [entries(batch)[0].id]);
   }
-  assert.equal(modelCalls, 4, 'known tap IDs route server-side with one AI intro per tap');
+  assert.equal(modelCalls, 1, 'known menu tap IDs route server-side with zero LLM calls');
   assert.equal(JSON.parse(entries('focused')[0].payload_json).interactive.action.sections[0].title, 'Siddha Classics');
-  assert.match(JSON.parse(entries('details')[0].payload_json).interactive.body.text, /Kabasura Kudineer Chooranam/);
 
   env.MOCK_OUTBOUND = 'false';
   let posted;
@@ -855,6 +859,146 @@ test('menu question, taps and typed availability run through extraction, outbox 
   seedInput(sqlite, 'typed', 'Thippili Rasayanam', 'text', null, initial + 12);
   assert.equal((await process('typed', 'typed')).status, 'menu_handled');
   assert.match(JSON.parse(entries('typed')[0].payload_json).interactive.body.text, /Thippili Rasayanam\n₹220/);
+});
+
+test('selection taps accumulate across menus, allow typed quantities, and confirm one combined bill', async t => {
+  const { sqlite, env } = setup(t);
+  const model = t.mock.method(AIGatewayService, 'extract', async () => { throw Error('unexpected model call'); });
+  const input = async (id, replyId, type = 'button_reply') => {
+    const message = parseWebhookAllEvents(metaReply(id, type, { id: replyId, title: 'Customer action' })).messages[0];
+    assert.equal(message.interactiveReply, true);
+    seedInput(sqlite, id, message.textBody, message.messageType, message.rawPayload);
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  const payload = outcome => JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(outcome.outboxIds.at(-1)).payload_json);
+  const snapshotCart = orderId => sqlite.prepare('SELECT sku, quantity FROM order_items WHERE order_id = ? ORDER BY sku').all(orderId).map(item => [item.sku, item.quantity]);
+  const first = await input('cart-first', 'vydy:product:SID-CLA-001', 'list_reply');
+  assert.equal(first.status, 'clarification_needed');
+  const { interactive } = payload(first);
+  assert.match(interactive.body.text, /Kabasura Kudineer Chooranam[\s\S]*Current selection/);
+  assert.deepEqual(interactive.action.buttons.map(button => button.reply.id), ['vydy:menu:cart_add', 'vydy:cart:confirm', 'vydy:cart:clear']);
+  for (const [index, action] of ['cart_add', 'full', 'siddha', 'ayurveda'].entries()) {
+    assert.equal((await input(`cart-menu-${index}`, `vydy:menu:${action}`)).status, 'menu_handled');
+    assert.deepEqual(snapshotCart(first.orderId), [['SID-CLA-001', 1]]);
+  }
+  const second = await input('cart-second', 'vydy:product:AYU-CLA-006', 'list_reply');
+  assert.equal(second.orderId, first.orderId);
+  assert.match(payload(second).interactive.body.text, /Kabasura Kudineer Chooranam[\s\S]*Chyawanprash Awaleha|Chyawanprash Awaleha[\s\S]*Kabasura Kudineer Chooranam/);
+  const again = await input('cart-second-again', 'vydy:product:AYU-CLA-006', 'list_reply');
+  assert.equal(again.orderId, first.orderId);
+  assert.deepEqual(await OrderProcessor.processBatch(env.DB, env, 'cart-second-again', customer, ['cart-second-again']), again);
+  assert.deepEqual(snapshotCart(first.orderId), [['AYU-CLA-006', 2], ['SID-CLA-001', 1]]);
+  seedInput(sqlite, 'cart-bad-unit', 'Add 2 tablets of Chyawanprash Awaleha');
+  assert.equal((await OrderProcessor.processBatch(env.DB, env, 'cart-bad-unit', customer, ['cart-bad-unit'])).status, 'menu_handled');
+  assert.deepEqual(snapshotCart(first.orderId), [['AYU-CLA-006', 2], ['SID-CLA-001', 1]]);
+  seedInput(sqlite, 'cart-typed', 'Chyawanprash Awaleha: 3');
+  assert.equal((await OrderProcessor.processBatch(env.DB, env, 'cart-typed', customer, ['cart-typed'])).status, 'clarification_needed');
+  const placed = await input('cart-confirm', 'vydy:cart:confirm');
+  assert.equal(placed.status, 'placed');
+  assert.equal(placed.orderId, first.orderId);
+  assert.deepEqual(snapshotCart(first.orderId), [['AYU-CLA-006', 3], ['SID-CLA-001', 1]]);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM orders').get().n, 1);
+  assert.match(payload(placed).text, /\/bill\//);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM private_bills').get().n, 1);
+  const unconfirmed = await input('cart-new', 'vydy:product:SID-CLA-001', 'list_reply');
+  seedInput(sqlite, 'cart-typed-addition', 'Add 2 Thippili Rasayanam');
+  assert.equal((await OrderProcessor.processBatch(env.DB, env, 'cart-typed-addition', customer, ['cart-typed-addition'])).status, 'clarification_needed');
+  assert.deepEqual(snapshotCart(unconfirmed.orderId), [['SID-CLA-001', 1], ['SID-CLA-004', 2]]);
+  assert.equal((await input('cart-clear', 'vydy:cart:clear')).status, 'cancelled');
+  assert.deepEqual(snapshotCart(unconfirmed.orderId), []);
+  assert.equal((await input('cart-empty', 'vydy:cart:confirm')).status, 'menu_handled');
+  assert.equal(model.mock.callCount(), 0);
+});
+
+test('a selection cart update cannot overwrite an admin-claimed draft', async t => {
+  const { sqlite, env } = setup(t);
+  const add = id => {
+    const raw = metaReply(id, 'list_reply', { id: 'vydy:product:SID-CLA-001', title: 'Catalog product' });
+    seedInput(sqlite, id, 'Catalog product', 'interactive', JSON.stringify(raw));
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  const draft = await add('cart-race-first');
+  const batch = env.DB.batch.bind(env.DB);
+  t.mock.method(env.DB, 'batch', statements => {
+    sqlite.prepare("UPDATE orders SET status = 'processing', updated_at = updated_at + 1 WHERE id = ? AND status = 'clarification_needed'").run(draft.orderId);
+    return batch(statements);
+  });
+  const lost = await add('cart-race-second');
+  assert.equal(lost.status, 'processing');
+  assert.equal(lost.outboxIds, undefined);
+  assert.equal(sqlite.prepare('SELECT quantity FROM order_items WHERE order_id = ?').get(draft.orderId).quantity, 1);
+});
+
+test('stale selection buttons and confirmation batched with a new tap do not place an order', async t => {
+  const { sqlite, env } = setup(t);
+  const seed = (id, replyId, context) => {
+    const raw = metaReply(id, 'button_reply', { id: replyId, title: 'Selection action' });
+    raw.entry[0].changes[0].value.messages[0].context = context ? { id: context } : undefined;
+    seedInput(sqlite, id, 'Selection action', 'interactive', JSON.stringify(raw));
+  };
+  const run = (batch, ...ids) => OrderProcessor.processBatch(env.DB, env, batch, customer, ids.length ? ids : [batch]);
+  seed('cart-stale-first', 'vydy:product:SID-CLA-001');
+  const first = await run('cart-stale-first');
+  sqlite.prepare("UPDATE outbox SET provider_message_id = 'wamid.first' WHERE id = ?").run(first.outboxIds.at(-1));
+  seed('cart-queued-add', 'vydy:product:AYU-CLA-006');
+  seed('cart-queued-confirm', 'vydy:cart:confirm');
+  assert.equal((await run('cart-queued', 'cart-queued-add', 'cart-queued-confirm')).status, 'clarification_needed');
+  seed('cart-stale-confirm', 'vydy:cart:confirm', 'wamid.first');
+  const stale = await run('cart-stale-confirm');
+  assert.equal(stale.status, 'menu_handled');
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM orders WHERE status = 'placed'").get().n, 0);
+  sqlite.prepare("UPDATE outbox SET provider_message_id = 'wamid.latest' WHERE id = ?").run(stale.outboxIds.at(-1));
+  seed('cart-valid-confirm', 'vydy:cart:confirm', 'wamid.latest');
+  assert.equal((await run('cart-valid-confirm')).status, 'placed');
+});
+
+test('WhatsApp Flow SKU submission places one combined catalog-priced order or holds a custom request', async t => {
+  const { sqlite, env } = setup(t);
+  const model = t.mock.method(AIGatewayService, 'extract', async () => { throw Error('unexpected model call'); });
+  const submit = async (id, raw) => {
+    const message = parseWebhookAllEvents(ycloudReply(id, 'nfm_reply', { response_json: JSON.stringify(raw) })).messages[0];
+    assert.equal(message.interactiveReply, true);
+    seedInput(sqlite, id, message.textBody, message.messageType, message.rawPayload);
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  const result = await submit('flow-order', {
+    siddha_items: ['SID-CLA-001'], ayurveda_items: ['AYU-CLA-006'],
+    quantities: 'Chyawanprash Awaleha: 3'
+  });
+  assert.equal(result.status, 'placed');
+  const items = sqlite.prepare('SELECT sku, quantity, price_source FROM order_items WHERE order_id = ? ORDER BY sku').all(result.orderId);
+  assert.deepEqual(items.map(row => [row.sku, row.quantity, row.price_source]), [
+    ['AYU-CLA-006', 3, 'catalog'], ['SID-CLA-001', 1, 'catalog']
+  ]);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM private_bills').get().n, 1);
+  const pending = await submit('flow-custom', { selected_products: ['SID-CLA-001'], extra_request: 'Unlisted syrup' });
+  assert.equal(pending.status, 'clarification_needed');
+  assert.equal(sqlite.prepare('SELECT sku FROM order_items WHERE order_id = ?').get(pending.orderId).sku, 'SID-CLA-001');
+  assert.equal(model.mock.callCount(), 0);
+});
+
+test('Flow orders exclude an open list cart and never verify a supplied invalid quantity', async t => {
+  const { sqlite, env } = setup(t);
+  const run = async (id, type, reply) => {
+    const [message] = parseWebhookAllEvents(ycloudReply(id, type, reply)).messages;
+    seedInput(sqlite, id, message.textBody, message.messageType, message.rawPayload);
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  const submit = (id, fields) => run(id, 'nfm_reply', { response_json: JSON.stringify(fields) });
+  const cart = await run('flow-other-cart', 'list_reply', { id: 'vydy:product:SID-CLA-001', title: 'Siddha product' });
+  const order = await submit('flow-scope', { ayurveda_items: ['AYU-CLA-006'] });
+  assert.equal(order.status, 'placed');
+  assert.notEqual(order.orderId, cart.orderId);
+  const selected = id => sqlite.prepare('SELECT sku FROM order_items WHERE order_id = ?').all(id).map(row => row.sku);
+  assert.deepEqual(selected(order.orderId), ['AYU-CLA-006']);
+  assert.deepEqual(selected(cart.orderId), ['SID-CLA-001']);
+  await run('flow-clear-cart', 'button_reply', { id: 'vydy:cart:clear', title: 'Clear selection' });
+  const invalid = await submit('flow-invalid-quantity', {
+    siddha_items: ['SID-CLA-001'], ayurveda_items: ['AYU-CLA-006'],
+    quantities: { 'SID-CLA-001': '3 tablets' }
+  });
+  assert.equal(invalid.status, 'clarification_needed');
+  assert.deepEqual(selected(invalid.orderId), ['AYU-CLA-006']);
 });
 
 test('unitless purchase: "2 triphala" after show menu and Browse Products tap triggers extraction', async t => {
@@ -1149,4 +1293,255 @@ test('Indian lakh/crore comma normalization, product-scoped cancel/remove, blank
   ]) {
     assert.equal(classify(text).kind, 'symptom', text);
   }
+});
+
+test('zero-LLM deterministic tap fast path handles menu, product row, confirm and clear taps without AI', async t => {
+  const { sqlite, env } = setup(t);
+  const model = t.mock.method(AIGatewayService, 'extract', async () => {
+    throw new Error('extract must not be called for deterministic taps');
+  });
+  const tap = async (id, replyId, type = 'button_reply') => {
+    const message = parseWebhookAllEvents(ycloudReply(id, type, { id: replyId, title: 'Tap' })).messages[0];
+    seedInput(sqlite, id, message.textBody, message.messageType, message.rawPayload);
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  assert.equal((await tap('tap-full', 'vydy:menu:full')).status, 'menu_handled');
+  assert.equal((await tap('tap-sid', 'vydy:menu:siddha')).status, 'menu_handled');
+  assert.equal((await tap('tap-ayu', 'vydy:menu:ayurveda')).status, 'menu_handled');
+  assert.equal((await tap('tap-req', 'vydy:menu:request')).status, 'menu_handled');
+  const added = await tap('tap-pro', 'vydy:product:AYU-PRO-001', 'list_reply');
+  assert.equal(added.status, 'clarification_needed');
+  assert.equal((await tap('tap-confirm', 'vydy:cart:confirm')).status, 'placed');
+  const added2 = await tap('tap-pro2', 'vydy:product:AYU-PRO-004', 'list_reply');
+  assert.equal(added2.status, 'clarification_needed');
+  assert.equal((await tap('tap-clear', 'vydy:cart:clear')).status, 'cancelled');
+  assert.equal(model.mock.callCount(), 0);
+});
+
+test('safeReplyText preserves conversational words (available, have, offer, carry, sell, stock, feel free) while blocking prices and advice', () => {
+  for (const reply of [
+    'Hello! Feel free to browse what we offer, or ask which products are available.',
+    'Happy to check what we have or carry in stock for you!',
+    'Let me know which items we sell that you are looking for.'
+  ]) {
+    assert.equal(safeReplyText(reply, 'greeting'), reply);
+    assert.equal(safeReplyText(reply, 'enquiry'), reply);
+  }
+  for (const blocked of [
+    'It is yours for five hundred bucks.',
+    'Total is two hundred rupees with free shipping.',
+    'Get a free bottle with your order.',
+    'Costs ₹150 per bottle.',
+    'Your order is confirmed and on its way.'
+  ]) {
+    assert.equal(safeReplyText(blocked, 'enquiry'), undefined, blocked);
+  }
+  assert.match(safeReplyText('Swallow aspirin to ease the pain.', 'enquiry'), /qualified clinician/i);
+});
+
+test('PRODUCT_NAME_PROMPT accepts &, (), ., /; partial and form-suffix catalog lookup keeps Add to order and AI requested_product', async t => {
+  const { env } = setup(t);
+  const recentPrompt = [{ direction: 'outbound', body: PRODUCT_NAME_PROMPT }];
+  for (const name of [
+    'Sandalwood & Turmeric Ubtan Paste',
+    'Brahmi Vati (60 tabs)',
+    'Ksheerabala 101 / Tailam',
+    'Vaidya No.1 / Tailam'
+  ]) {
+    const res = classifyConversationalBatch(conversation(name), recentPrompt);
+    assert.deepEqual(res, { kind: 'menu', action: { mode: 'requested_product', product_name: name } }, name);
+  }
+
+  for (const [query, expectedSku, expectedName] of [
+    ['Triphala powder', 'AYU-CLA-001', 'Triphala Churna'],
+    ['Brahmi', 'AYU-CLA-003', 'Brahmi Vati'],
+    ['Brahmi Vati (60 tabs)', 'AYU-CLA-003', 'Brahmi Vati'],
+    ['Sandalwood & Turmeric Ubtan Paste', 'AYU-PRO-004', 'Sandalwood & Turmeric Ubtan Paste']
+  ]) {
+    const tool = await AIToolRegistry.execute(toolName, { mode: 'requested_product', product_name: query }, env);
+    assert.equal(tool.success, true);
+    const card = tool.result.messages[0].interactive;
+    assert.ok(card.body.text.includes(expectedName), `${query} -> ${expectedName}`);
+    assert.deepEqual(card.action.buttons.map(b => b.reply), [
+      { id: `vydy:product:${expectedSku}`, title: 'Add to order' },
+      { id: 'vydy:menu:full', title: 'Browse Products' },
+      { id: 'vydy:menu:request', title: 'Request a Product' }
+    ]);
+  }
+
+  delete env.AI_GATEWAY_API_KEY;
+  env.AI = {
+    run: async () => ({
+      response: JSON.stringify({
+        intent: 'enquiry',
+        items: [],
+        issues: [],
+        replyText: 'Let me check what we have available for that product.',
+        menuAction: { mode: 'requested_product', product_name: 'Brahmi Vati' }
+      })
+    })
+  };
+  const extracted = await AIGatewayService.extract(env, {
+    customerWaId: customer,
+    messages: conversation('Can you check if Brahmi is stocked?')
+  });
+  assert.equal(extracted.menuAction?.mode, 'requested_product');
+  assert.equal(extracted.menuAction?.product_name, 'Brahmi Vati');
+  assert.match(extracted.menuMessages[0].body.text, /^Let me check what we have available[\s\S]*Brahmi Vati\n₹350/);
+  assert.equal(extracted.menuMessages[0].action.buttons[0].reply.id, 'vydy:product:AYU-CLA-003');
+});
+
+test('selectionCart supports natural count units, concise acks, combined remove+add, and non-catalog AI fallback', async t => {
+  const { sqlite, env } = setup(t);
+  let extractCalls = 0;
+  t.mock.method(AIGatewayService, 'extract', async (_env, input) => {
+    extractCalls++;
+    const body = input.messages.map(m => m.body).join(' ');
+    if (body.includes('Unlisted Syrup')) {
+      return {
+        intent: 'order',
+        items: [{ rawName: 'Unlisted Syrup', quantity: 2, estimatedUnitPricePaise: 15000, sourceMessageIds: [input.messages[0].id] }],
+        issues: []
+      };
+    }
+    if (body.includes('Dolo 650')) {
+      return {
+        intent: 'order',
+        items: [{ rawName: 'Dolo 650', quantity: 2, estimatedUnitPricePaise: 3000, sourceMessageIds: [input.messages[0].id] }],
+        issues: []
+      };
+    }
+    return { intent: 'other', items: [], issues: [] };
+  });
+
+  const tapAdd = async (id, sku) => {
+    const raw = metaReply(id, 'list_reply', { id: `vydy:product:${sku}`, title: 'Add item' });
+    seedInput(sqlite, id, 'Add item', 'interactive', JSON.stringify(raw));
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  const sendText = (id, body) => {
+    seedInput(sqlite, id, body);
+    return OrderProcessor.processBatch(env.DB, env, id, customer, [id]);
+  };
+  const cartRows = orderId => sqlite.prepare('SELECT sku, raw_input_name, quantity FROM order_items WHERE order_id = ? ORDER BY rowid').all(orderId)
+    .map(r => [r.sku ?? r.raw_input_name, r.quantity]);
+
+  const cart = await tapAdd('sc-start', 'SID-CLA-001');
+  assert.equal(cart.status, 'clarification_needed');
+
+  // Natural count units & partial/form-suffix matching (zero LLM)
+  const bottles = await sendText('sc-bottles', 'Add 2 bottles of Triphala powder');
+  assert.equal(bottles.status, 'clarification_needed');
+  const tabs = await sendText('sc-tabs', 'Add 2 tabs of Brahmi');
+  assert.equal(tabs.status, 'clarification_needed');
+  assert.equal(extractCalls, 0);
+  assert.deepEqual(cartRows(cart.orderId), [
+    ['SID-CLA-001', 1],
+    ['AYU-CLA-001', 2],
+    ['AYU-CLA-003', 2]
+  ]);
+
+  // Concise polite acknowledgment without spamming the full list
+  const ack = await sendText('sc-ack', 'thanks');
+  assert.equal(ack.status, 'menu_handled');
+  assert.equal(extractCalls, 0);
+  const ackPayload = JSON.parse(sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(ack.outboxIds[0]).payload_json);
+  assert.ok(ackPayload.interactive.body.text.length < 120);
+  assert.doesNotMatch(ackPayload.interactive.body.text, /Current selection/);
+
+  // Combined remove + catalog add (zero LLM)
+  const swap = await sendText('sc-swap', 'remove Kabasura and add 2 boxes of Chyawanprash');
+  assert.equal(swap.status, 'clarification_needed');
+  assert.equal(extractCalls, 0);
+  assert.deepEqual(cartRows(cart.orderId), [
+    ['AYU-CLA-001', 2],
+    ['AYU-CLA-003', 2],
+    ['AYU-CLA-006', 2]
+  ]);
+
+  // Non-catalog addition mixed with catalog addition falls back cleanly to AI
+  const mixedNonCatalog = await sendText('sc-mixed-nc', 'Add 1 Chyawanprash Awaleha and 2 Unlisted Syrup');
+  assert.equal(mixedNonCatalog.status, 'clarification_needed');
+  assert.equal(extractCalls, 1);
+  assert.deepEqual(cartRows(cart.orderId), [
+    ['AYU-CLA-001', 2],
+    ['AYU-CLA-003', 2],
+    ['AYU-CLA-006', 3],
+    ['Unlisted Syrup', 2]
+  ]);
+
+  // Combined remove + non-catalog add
+  const swapNonCatalog = await sendText('sc-swap-nc', 'remove Triphala and add 2 Dolo 650');
+  assert.equal(swapNonCatalog.status, 'clarification_needed');
+  assert.equal(extractCalls, 2);
+  assert.deepEqual(cartRows(cart.orderId), [
+    ['AYU-CLA-003', 2],
+    ['AYU-CLA-006', 3],
+    ['Unlisted Syrup', 2],
+    ['Dolo 650', 2]
+  ]);
+
+  // Confirm Order places one combined bill with both catalog and non-catalog items (zero LLM)
+  const confirmMsg = parseWebhookAllEvents(metaReply('sc-confirm', 'button_reply', { id: 'vydy:cart:confirm', title: 'Confirm Order' })).messages[0];
+  seedInput(sqlite, 'sc-confirm', confirmMsg.textBody, confirmMsg.messageType, confirmMsg.rawPayload);
+  const placed = await OrderProcessor.processBatch(env.DB, env, 'sc-confirm', customer, ['sc-confirm']);
+  assert.equal(placed.status, 'placed');
+  assert.equal(placed.orderId, cart.orderId);
+  assert.equal(extractCalls, 2);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM private_bills').get().n, 1);
+});
+
+test('YCloud outbox dispatch saves wamid and status webhook updates messages.status via externalId, s.id, or wamid', async t => {
+  const { sqlite, env } = setup(t);
+  env.ALLOW_UNSIGNED_WEBHOOKS = 'true';
+  const enq = await OutboxService.enqueue(env.DB, {
+    dedupeKey: 'yc-status-test',
+    customerWaId: customer,
+    payload: { to: customer, type: 'text', text: 'Hello from Vydy' }
+  });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    id: 'yc_msg_101',
+    wamid: 'wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgSQkJC',
+    status: 'accepted'
+  }));
+  const dispatch = await OutboxService.processById(env.DB, env, enq.id);
+  assert.equal(dispatch.outcome, 'sent');
+  assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'yc_msg_101'").get().status, 'accepted');
+  const savedOutbox = sqlite.prepare('SELECT payload_json FROM outbox WHERE id = ?').get(enq.id);
+  assert.equal(JSON.parse(savedOutbox.payload_json).providerWamid, 'wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgSQkJC');
+
+  const app = new Hono();
+  app.post('/webhook', handleWebhookPost);
+
+  // 1. YCloud webhook arrives with wamid + externalId -> updates messages.status to 'delivered'
+  const deliveredRes = await app.request('/webhook', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      type: 'whatsapp.message.updated',
+      whatsappMessage: {
+        id: 'yc_msg_101',
+        wamid: 'wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgSQkJC',
+        externalId: enq.id,
+        status: 'delivered'
+      }
+    })
+  }, env);
+  assert.equal(deliveredRes.status, 200);
+  assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'yc_msg_101'").get().status, 'delivered');
+
+  // 2. Subsequent webhook arrives WITHOUT externalId, using wamid -> updates messages.status to 'read'
+  const readRes = await app.request('/webhook', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      type: 'whatsapp.message.updated',
+      whatsappMessage: {
+        wamid: 'wamid.HBgMOTE5ODc2NTQzMjEwFQIAERgSQkJC',
+        status: 'read'
+      }
+    })
+  }, env);
+  assert.equal(readRes.status, 200);
+  assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'yc_msg_101'").get().status, 'read');
 });

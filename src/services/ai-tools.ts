@@ -245,7 +245,7 @@ export class AIToolRegistry {
           }
           const to = customer_wa_id?.replace(/^\+/, '');
           const intro = typeof replyText === 'string' ? safeReplyText(replyText, 'menu') : undefined;
-          const messages = addMenuIntro(await buildProductMenu(env.DB, action.data), intro).map(interactive => ({
+          const messages = addMenuIntro(await buildProductMenu(env.DB, action.data, env), intro).map(interactive => ({
             ...(to ? { to } : {}), type: 'interactive' as const, interactive
           }));
           const outboxIds: string[] = [];

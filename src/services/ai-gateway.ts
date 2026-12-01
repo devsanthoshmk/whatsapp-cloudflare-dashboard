@@ -306,7 +306,7 @@ ${menusEnabled ? 'Omit menuAction for orders and unrelated conversation.' : ''}`
       input = { ...input, menuHint, replyContext, catalogContext };
       const request = await this.buildRequest(env, input);
       const renderMenu = async (action: MenuAction, intro?: string) => {
-        const messages = await measureStage(input.stages, 'd1ReadMs', () => buildProductMenu(env.DB, action))
+        const messages = await measureStage(input.stages, 'd1ReadMs', () => buildProductMenu(env.DB, action, env))
           .catch(() => [productMenuShortcuts('I couldn’t check the catalog right now. Please try again shortly.')]);
         return addMenuIntro(messages, safeReplyText(intro,
           input.messages.some(message => hasReliefCue(message.body ?? '')) ? 'symptoms' : 'menu'));
@@ -379,10 +379,32 @@ ${menusEnabled ? 'Omit menuAction for orders and unrelated conversation.' : ''}`
           }
           if (!menuHint && menuAction?.mode === 'requested_product') {
             const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+            const formOrGeneric = new Set([
+              'powder', 'churna', 'curna', 'churnam', 'chooranam', 'choornam',
+              'oil', 'tailam', 'thailam', 'tablet', 'tablets', 'tab', 'tabs', 'vati', 'gutika',
+              'capsule', 'capsules', 'cap', 'caps', 'syrup', 'balm', 'cream', 'gel', 'drops',
+              'lehyam', 'legiyam', 'avaleha', 'awaleha', 'kwatham', 'kasayam', 'arishtam',
+              'paste', 'serum', 'ultra', 'herbal', 'ayurvedic', 'product', 'medicine'
+            ]);
             const term = normalize(menuAction.product_name!);
             const context = [...input.messages, ...(input.recentContext ?? [])].filter(m => m.direction === 'inbound')
               .map(m => ` ${normalize(m.body ?? '')} `);
-            if (!term || !context.some(text => text.includes(` ${term} `))) menuAction = undefined;
+            const coreTokens = term.split(/\s+/).filter(t => t.length >= 3 && !formOrGeneric.has(t));
+            const catalogAliases = (Array.isArray(catalogContext) ? catalogContext : [])
+              .filter((row: any) => row && typeof row.name === 'string' &&
+                (normalize(row.name) === term || normalize(row.classical_name ?? '') === term))
+              .flatMap((row: any) => [normalize(row.name), normalize(row.classical_name ?? '')])
+              .flatMap(s => s.split(/\s+/))
+              .filter(t => t.length >= 3 && !formOrGeneric.has(t));
+            const candidateTokens = [...new Set([...coreTokens, ...catalogAliases])];
+            const contextWords = context.flatMap(text => text.trim().split(/\s+/)).filter(w => w.length >= 3);
+            const groundedInContext = Boolean(term) && (
+              context.some(text => text.includes(` ${term} `)) ||
+              candidateTokens.some(tok => contextWords.some(w =>
+                w === tok || (w.length >= 4 && tok.startsWith(w)) || (tok.length >= 4 && w.startsWith(tok))
+              ))
+            );
+            if (!groundedInContext) menuAction = undefined;
           }
           if (!menuAction) {
             delete extraction.menuAction;

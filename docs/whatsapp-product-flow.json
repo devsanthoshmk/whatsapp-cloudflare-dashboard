@@ -1,0 +1,152 @@
+{
+  "version": "5.0",
+  "data_api_version": "3.0",
+  "routing_model": {
+    "PRODUCT_SELECT": []
+  },
+  "screens": [
+    {
+      "id": "PRODUCT_SELECT",
+      "title": "Vydy Product Order",
+      "terminal": true,
+      "success": true,
+      "refresh_on_back": true,
+      "data": {
+        "error_message": {
+          "type": "string",
+          "__example__": "Please select at least one product or enter a product request."
+        },
+        "has_error": {
+          "type": "boolean",
+          "__example__": false
+        },
+        "siddha_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          "__example__": [
+            {
+              "id": "SID-CLA-001",
+              "title": "Kabasura Kudineer Chooranam"
+            },
+            {
+              "id": "SID-CLA-002",
+              "title": "Nilavembu Kudineer Chooranam"
+            }
+          ]
+        },
+        "ayurveda_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          "__example__": [
+            {
+              "id": "AYU-CLA-001",
+              "title": "Triphala Churna"
+            },
+            {
+              "id": "AYU-CLA-002",
+              "title": "Ashwagandhadi Lehyam"
+            }
+          ]
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Browse Vydy Catalog"
+          },
+          {
+            "type": "TextBody",
+            "text": "Select Siddha or Ayurveda products below, or enter another product request."
+          },
+          {
+            "type": "TextBody",
+            "text": "${data.error_message}",
+            "visible": "${data.has_error}"
+          },
+          {
+            "type": "Form",
+            "name": "product_selection",
+            "children": [
+              {
+                "type": "CheckboxGroup",
+                "name": "siddha_items",
+                "label": "Siddha Classics",
+                "required": false,
+                "data-source": "${data.siddha_options}"
+              },
+              {
+                "type": "CheckboxGroup",
+                "name": "ayurveda_items",
+                "label": "Ayurveda Classics",
+                "required": false,
+                "data-source": "${data.ayurveda_options}"
+              },
+              {
+                "type": "TextInput",
+                "name": "extra_request",
+                "label": "Other product",
+                "input-type": "text",
+                "required": false,
+                "max-length": 200,
+                "helper-text": "Optional: type any product not listed above"
+              },
+              {
+                "type": "TextInput",
+                "name": "quantities",
+                "label": "Quantities",
+                "input-type": "text",
+                "required": false,
+                "max-length": 200,
+                "helper-text": "Optional: product name followed by count, e.g. Triphala Churna: 2"
+              },
+              {
+                "type": "TextArea",
+                "name": "notes",
+                "label": "Order notes",
+                "required": false,
+                "max-length": 400,
+                "helper-text": "Optional changes to your selection"
+              },
+              {
+                "type": "Footer",
+                "label": "Submit Order",
+                "on-click-action": {
+                  "name": "data_exchange",
+                  "payload": {
+                    "siddha_items": "${form.siddha_items}",
+                    "ayurveda_items": "${form.ayurveda_items}",
+                    "extra_request": "${form.extra_request}",
+                    "quantities": "${form.quantities}",
+                    "notes": "${form.notes}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

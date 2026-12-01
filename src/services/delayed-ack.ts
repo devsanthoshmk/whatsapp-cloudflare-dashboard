@@ -87,13 +87,14 @@ export async function runWithDelayedAck(
   let pendingMedia = false;
   let processorResult: BatchOutcome;
   const findFinalReply = () => deps.db.prepare(`
-    SELECT id FROM outbox WHERE dedupe_key IN (?1, ?2, ?3, ?4, ?5, ?6)
+    SELECT id FROM outbox WHERE dedupe_key IN (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?10, ?11)
     OR dedupe_key IN (SELECT 'out_placed_' || id || '_rev' || revision FROM orders WHERE batch_key = ?7)
     UNION ALL SELECT id FROM admin_events WHERE cursor_id = ?8
     LIMIT 1
   `).bind(`out_review_${batchKey}`, `out_clarification_${batchKey}`, `out_clar_${batchKey}`,
     `out_enquiry_${batchKey}`, `out_other_${batchKey}`, `${batchKey}_menu_0`,
-    batchKey, `evt_batch_terminal_${batchKey}`).first();
+    batchKey, `evt_batch_terminal_${batchKey}`,
+    `out_selection_${batchKey}`, `out_selection_list_${batchKey}`, `out_selection_conflict_${batchKey}`).first();
 
   // If we've already exceeded the threshold, fire immediately but still check
   // that the processor hasn't somehow already committed a final state.

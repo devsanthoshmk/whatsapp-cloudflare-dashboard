@@ -14,6 +14,10 @@ export interface Env {
   META_ACCESS_TOKEN?: string;
   PHONE_NUMBER_ID?: string;
   WABA_ID?: string;
+  /** Optional Meta/WhatsApp Flow ID for interactive product menu Flows; when unset/empty, falls back to list/button menus. */
+  WHATSAPP_PRODUCT_FLOW_ID?: string;
+  /** Optional WhatsApp Flow mode ('draft' | 'published'); defaults to 'published'. */
+  WHATSAPP_PRODUCT_FLOW_MODE?: string;
   AUTH_PASSWORD?: string;
   ADMIN_EMAIL?: string;
   ADMIN_PASSWORD?: string;

@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Env } from './types.ts';
 import { handleWebhookVerification, handleWebhookPost } from './handlers/webhook.ts';
+import { handleFlowEndpoint } from './handlers/flow.ts';
 import {
   handleAuthLogin,
   handleAuthLogout,
@@ -164,6 +165,9 @@ app.use('/api/*', async (c, next) => {
 // Webhook routes (exempt from session auth so Meta/YCloud webhooks can deliver)
 app.get('/webhook', handleWebhookVerification);
 app.post('/webhook', handleWebhookPost);
+
+// WhatsApp Flows Data Exchange route (exempt from session auth; plain JSON endpoint)
+app.post('/whatsapp/flow', handleFlowEndpoint);
 
 // Public customer-accessible bill route (scoped by private hash token, no admin session cookie needed)
 app.get('/bill/:token', handleGetPublicBill);
